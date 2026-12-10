@@ -1,0 +1,711 @@
+REDIS RATE LIMITER: DESIGN DECISIONS
+=====================================
+
+CORE CONCEPTS
+-------------
+Rule     = one limit, a pure filter. Has: limit, window. No identity.
+           Example: 5 requests per minute.
+Policy   = a set of rules + how to apply them.
+           Has: name, key_by (Identity), rules, on_cache_failure, on_limit_exceeded.
+           Example: login_protection = key_by IP, rules [5/min, 20/hour], Lockout(900)
+Budget   = a named policy shared by several endpoints (one set of counts).
+Identity = name + resolver(ctx) -> str. Built-ins (IP, USER, API_KEY) or custom;
+           combinable with | (see Decision 9).
+
+Analogy: a rule is one speed limit sign; a policy is the full traffic plan for a road.
+
+DECISION 1: How are rules combined inside a policy?
+---------------------------------------------------
+Options:
+  A) AND - request must pass ALL rules
+  B) OR  - request must pass ANY rule
+  C) Configurable per policy
+
+Pros / Cons:
+  AND  + Each added rule makes protection stronger
+       + Simple to reason about
+  OR   - Each added rule makes protection weaker
+       - Attacker only needs to satisfy one rule, so strict rules become useless
+  Configurable
+       - Extra complexity for a mode (OR) with no real use case
+       - The usual "OR" need (free vs premium limits) is really
+         "pick a different policy", not OR
+
+DECIDED: AND only.
+
+
+DECISION 2: What happens if Redis is down?
+------------------------------------------
+Parameter: on_cache_failure (use an Enum, not a string, to avoid typos)
+Options:
+  FAIL_OPEN   - allow all requests
+  FAIL_CLOSED - block all requests
+
+Pros / Cons:
+  FAIL_OPEN    + App stays up when Redis is down
+               - No protection during the outage
+               Good for: normal APIs, where availability matters more
+  FAIL_CLOSED  + Protection is never bypassed
+               - App goes down whenever Redis goes down
+               Good for: login, payments, costly endpoints
+
+DECIDED: Configurable per policy via on_cache_failure.
+
+
+DECISION 3: How does an endpoint get its policy?
+------------------------------------------------
+Options:
+  A) Per-route decorator: @rate_limit(policy)
+  B) Central config mapping routes to policies
+  C) Both
+
+DECIDED: Decorator with a policy object.
+         @rate_limit(policy) -> uses that policy
+         @rate_limit()       -> falls back to ONE app-wide default policy
+
+
+DECISION 4: Are undecorated routes limited?
+-------------------------------------------
+Options:
+  A) Opt-in  - only decorated routes are limited
+  B) Safe by default - every route gets the default policy (needs middleware)
+
+Pros / Cons:
+  Opt-in          + Simple, decorator only, no middleware
+                  + Other rate-limiting libraries can own other endpoints
+                  - A forgotten decorator means no limit on that route
+  Safe by default + Nothing is accidentally left unprotected
+                  - Needs middleware
+                  - Clashes with other rate limiters on the same routes
+
+DECIDED: Opt-in. Only decorated endpoints are enforced.
+Reason: other endpoints may use pre-existing libraries.
+
+DECISION 5: Counting model - fixed counter or sliding window log?
+-----------------------------------------------------------------
+Options:
+  A) Fixed window counter - one number per rule, INCR + key TTL, resets when TTL ends
+  B) Sliding window log   - store each request; count requests in the last N seconds from now
+
+Pros / Cons:
+  Fixed counter       + Very low memory (one number per rule)
+                      + Simple, fast
+                      - Boundary burst on EVERY rule: count resets all at once
+                        20/hour -> 20 at 12:59 + 20 at 13:01 = 40 in 2 minutes
+                      - Each rule's window starts when ITS key is created, so
+                        windows of different rules are misaligned; worst case hard to predict
+  Sliding window log  + Exact: each check looks back N seconds from now, nothing resets
+                      + No boundary burst, no window alignment issues
+                      - More memory: stores one entry per request in the window
+
+DECIDED: Sliding window log.
+
+DECISION 5A: Is identity resolved per rule or per policy?
+---------------------------------------------------------
+Options:
+  A) Per rule only             - every rule has its own key_by
+  B) Policy default + override - policy has a default key_by; a rule may override it
+  C) Per policy only           - one identity for all rules; rules are pure filters
+
+Pros / Cons:
+  Per rule / override  + Mixed identities (ip AND username) in one policy
+                       - A policy's hashes drift across identities:
+                           rl:/login:ip:1.2.3.4:minute
+                           rl:/login:username:achyut:day
+                         no longer one coherent set of counts for one client
+                       - More complex resolution
+  Per policy only      + One identity -> one set of hashes -> rules filter them
+                       + Rules stay pure filters: (limit, window), no identity
+                       - Cannot mix identities in one policy
+                       - Stacking decorators rejected (ambiguous), so mixing is
+                         not supported at all
+
+DECIDED: Per policy only (C).
+  Rule   = (limit, window)          - pure filter, no key_by
+  Policy = key_by + rules + on_cache_failure + on_limit_exceeded
+  One decorator per endpoint: @rate_limit(policy). No stacking.
+  Accepted limitation: no mixed identities in one policy. Revisit only if needed.
+
+  Constraint: window must be UNIQUE per policy.
+    Two rules with the same window share one hash (same key) -> every request
+    written twice -> double count. Policy must reject duplicate windows at creation.
+
+DECISION 5B: How is the sliding window log stored in Redis?
+-----------------------------------------------------------
+Options:
+  A) One ZSET per identity - score = timestamp; ZCOUNT per rule window
+  B) One HASH per identity - per-field TTL = longest window; HLEN = count
+  C) One HASH per rule     - per-field TTL = that rule's window; HLEN per rule
+
+Pros / Cons:
+  ZSET (A)            + One entry per request, serves all rules
+                      + Per-rule counts via query: ZCOUNT over [now - window, now]
+                      + Works on any Redis version
+                      - Must trim old entries manually on every request (ZREMRANGEBYSCORE)
+  Single hash (B)     + Redis expires entries itself
+                      - Fields carry no timestamp: HLEN only answers the LONGEST window
+                      - Cannot check shorter rules (5/min) -> only works with one rule
+  Hash per rule (C)   + Exact sliding window per rule
+                      + Per-rule counts via storage: one hash per rule, HLEN each
+                      + Redis expires entries itself; idle keys vanish automatically
+                      + One hash per window (max 3 per identity).
+                      - Memory: each request stored once per rule
+                      - Needs Redis 7.4+ (HEXPIRE, per-field TTL)
+
+DECIDED: Hash per rule (C).
+  Each hash is its own sliding window log; Redis does the expiry.
+  Check Redis version on the deployment target (7.4+ required).
+
+
+DECISION 5C: What is the field name inside each hash?
+-----------------------------------------------------
+Options:
+  A) HLEN + 1
+  B) max + 1
+  C) Unique id (UUID or timestamp + random)
+
+Pros / Cons:
+  HLEN + 1   - BUG: old fields expire, HLEN drops, the new name collides with a
+               live field, HSET overwrites instead of adding -> undercount
+               Example: {1,2,3} -> "1" expires -> HLEN=2 -> writes "3" again -> count stays 2
+  max + 1    - Hash doesn't track its max; must read all fields (slow)
+             - Two instances can read the same max and write the same name -> collision
+  Unique id  + No reads needed, no collisions
+             + Names carry no meaning; only HLEN matters
+
+DECIDED: Unique id.
+
+
+DECISION 5D: Which windows are allowed, and how do they appear in the key?
+--------------------------------------------------------------------------
+Options:
+  A) Fixed set: MINUTE, HOUR, DAY - at most one rule each (max 3 rules per policy)
+  B) Any window size in seconds   - each window at most once per policy
+
+Pros / Cons:
+  Fixed set  + Simple and predictable; every policy has the same shape
+             + Readable keys: rl:/login:ip:1.2.3.4:minute
+             + Max 3 rules -> max 3 hashes per identity; bounded cost per request
+             - Cannot express e.g. "3 per 10 seconds" without adding a new window
+  Any size   + Fully flexible
+             - Policies vary in shape; keys less readable (:60, :3600)
+             - Unbounded number of rules per policy
+
+DECIDED: Fixed set (A).
+  Window is an Enum:
+    MINUTE = 60, HOUR = 3600, DAY = 86400
+    name  -> used in the key
+    value -> used as the field TTL (seconds)
+  Validation at policy creation:
+    - Each window used at most once (duplicates would share one hash -> double count)
+    - 1 to 3 rules per policy
+  Adding a new window later = adding one Enum member (deliberate change)
+
+Key layout: final format in 8A (hash tags) and 9C (hashed identity value).
+    <prefix>:{<endpoint>:<identity_type>:<identity_value>}:<window_name> -> HASH
+    rl:{/login:ip:<hash>}:minute  -> { <uuid>: "", ... }  field TTL 60s
+    rl:{/login:ip:<hash>}:hour    -> { <uuid>: "", ... }  field TTL 3600s
+    rl:{/login:ip:<hash>}:day     -> { <uuid>: "", ... }  field TTL 86400s
+  why {} ? use {} around the important identifier section to resolve the keys to the redis  ndoe in case of redis cluster   
+
+Notes:
+  - Redis has no nesting: these are independent top-level keys sharing a prefix
+  - No parent key; each hash is deleted on its own when its last field expires
+  - Including <endpoint> in the key means counts are per endpoint (see Decision 6)
+
+Request flow (check first, all-or-nothing - see Decision 7):
+  1. For each rule:  HLEN <key>  -> if count >= limit -> REJECT (write nothing)
+  2. All passed -> for each rule:
+       HSET    <key> <unique_id> ""             add the request
+       HEXPIRE <key> <window.value> <field>     field slides out after the window
+  3. ALLOW
+  Steps 1-2 must run as ONE atomic step (see Decision 8).
+  Full flow including lockouts and strikes: see Decision 10.
+
+
+DECISION 6: Is the count shared across endpoints or kept per endpoint?
+----------------------------------------------------------------------
+Options:
+  A) Per endpoint only     - key = endpoint + identity
+  B) Shared per policy     - key = policy + identity
+  C) Per endpoint by default + explicit shared Budget
+       Budget = named group; every endpoint in it resolves to the same hashes
+
+Use cases for sharing:
+  - Auth brute force: /login, /login/otp, /forgot-password -> attacker targets
+    the account through any door; per endpoint gives N x the tries
+  - Costly feature quota: /ai/* -> limit protects the shared resource
+  - API plan quota: "1000 requests/day" is about the client, not an endpoint
+Use case for per endpoint:
+  - Limit protects that endpoint's own capacity (slow report: 10/min)
+
+Pros / Cons:
+  Per endpoint only  + Simple, no ambiguity
+                     - Cannot express shared budgets / quotas
+  Shared per policy  - Sharing depends on passing the SAME object:
+                       two identical Policy(...) objects would not share -> ambiguous
+  Budget (C)         + Sharing is explicit and named, not tied to object identity
+                     + Default stays simple (per endpoint)
+                     - Needs a registry to keep budget names unique
+
+DECIDED: C - per endpoint by default, explicit Budget for sharing.
+  Per endpoint key: rl:{<endpoint>:<identity_type>:<hash>}:<window>
+  Budget key:       rl:{budget:<budget_name>:<identity_type>:<hash>}:<window>
+  (hash tags: 8A, hashed value: 9C)
+
+
+DECISION 6A: Does the Budget own the policy?
+--------------------------------------------
+Options:
+  A) Budget owns the policy - one key_by + one set of rules; endpoints only join
+  B) Policy-agnostic budget - each endpoint brings its own policy
+
+Pros / Cons:
+  Owns policy     + Budget means exactly one thing: one identity, one limit
+                  - An endpoint cannot add its own extra limit on top of the budget
+                    (that would need two checks on one endpoint = stacking, rejected)
+  Policy-agnostic - Different limits on the same hash -> limit becomes meaningless
+                      /login (5/min) and /login/otp (10/min) share one hash;
+                      at 7 entries /login rejects, /otp allows -> attacker uses /otp
+                  - Different key_by -> different keys -> nothing is shared
+                      /forgot-password with key_by user writes to
+                      rl:budget:auth:user:..., not rl:budget:auth:ip:...
+
+DECIDED: Budget owns the policy.
+  Budget = name + key_by + rules + on_cache_failure + on_limit_exceeded
+  Example:
+    auth = Budget(name="auth", key_by=ip,
+                  rules=[Rule(5, Window.MINUTE), Rule(20, Window.HOUR)])
+
+
+DECISION 6B: How are Budget names kept unique?
+----------------------------------------------
+Options:
+  A) Registry - budgets register by name; duplicate name raises at startup
+  B) Enum     - all budget names listed in one Enum
+  C) No check
+
+Pros / Cons:
+  Registry  + Clashes fail loudly at startup
+            + Adding a budget needs no central edit
+  Enum      + Typos impossible
+            - Every new budget means editing the Enum
+  No check  - Typo or clash silently splits or merges budgets
+
+DECIDED: Registry, fail at startup.
+  Reason: the name decides sharing, so a clash or typo must fail loudly.
+
+
+DECISION 6C: How does an endpoint attach a policy or a budget?
+--------------------------------------------------------------
+Options:
+  A) One decorator, type check     - @rate_limit(policy_or_budget)
+  B) One decorator, keyword        - @rate_limit(policy=...) / @rate_limit(budget=...)
+  C) Separate decorators           - @rate_limit(policy) / @shared_rate_limit(budget)
+
+Pros / Cons:
+  Type check  - Can't tell if it's shared without checking the variable
+  Keyword     + One entry point
+              - Needs "exactly one of policy / budget" validation
+  Separate    + Sharing is visible at the call site
+              + Each decorator takes one type: simple signatures and type hints
+              + Matches established libraries (Flask-Limiter / slowapi:
+                limit vs shared_limit)
+              - Two names to document
+              - Default fallback exists on only one of them
+
+DECIDED: Separate decorators (C).
+  @rate_limit(policy)          -> per endpoint
+  @rate_limit()                -> per endpoint, app-wide default policy
+  @shared_rate_limit(budget)   -> shared via budget
+
+  Stacking guard (needed in ANY option):
+    The first decorator marks the function; a second rate-limit decorator on
+    the same endpoint (same or different type) raises at startup.
+    Even one decorator could be stacked: @rate_limit(a) @rate_limit(b).
+
+
+DECISION 6D: Is the app-wide default per endpoint or shared?
+------------------------------------------------------------
+Options:
+  A) Per endpoint      - default policy, counted separately on each endpoint
+  B) Shared budget     - all default endpoints share one budget (app-wide quota)
+
+DECIDED: Per endpoint.
+  Reason: sharing is always explicit; @rate_limit() never shares.
+
+  @shared_rate_limit has NO default - budget argument is required.
+    Reason: a default budget would silently merge every endpoint that skips
+    the argument (e.g. /login and /reports/export sharing one limit).
+    A budget exists to NAME what is shared; an unnamed default defeats that.
+    App-wide quota, if ever needed -> an explicit named Budget ("global").
+    The asymmetry with @rate_limit() is intentional: a per-endpoint default
+    cannot affect other endpoints; a shared default can.
+
+
+DECISION 7: Do rejected requests count?
+---------------------------------------
+Scenario: policy 5/min + 20/hour; client already used 5 this minute.
+          Request #6 -> minute rule fails -> REJECTED.
+          Is #6 written into the hashes?
+
+Options:
+  X) Write first, then check - rejected requests are counted
+  Y) Check first, write only if allowed - rejected requests are NOT counted
+
+Pros / Cons:
+  X  + Hammering is punished: every retry pushes the unblock time further out
+     - Memory UNBOUNDED: attacker sending 10,000 req/min creates 10,000 fields;
+       the rate limiter itself becomes an attack target
+     - Impatient real users lock themselves out longer
+     - Unblock time is unpredictable -> cannot give an accurate Retry-After
+     - Logs requests that consumed nothing (denied requests did no work)
+  Y  + Memory BOUNDED: a hash never holds more fields than its rule's limit
+       (minute hash max 5, hour hash max 20)
+     + Only requests that actually went through are recorded
+     + Predictable unblock: client is unblocked when its oldest entry ages out
+     + Fair to real users
+     - Hammering while blocked costs the attacker nothing (only 429s)
+       -> the limit still holds; attacker never gets more than the limit through
+
+DECIDED: Y - check first, write only if allowed.
+  Reason: protects against attackers while keeping memory capped;
+          denied requests consumed nothing, so there is nothing to log.
+
+All-or-nothing write:
+  Request is written to ALL rule hashes, or to NONE.
+  If any rule fails -> nothing written anywhere (not even to rules that passed).
+  Reason: partial writes make hashes disagree about what actually happened.
+
+Repeat offenders: handled by on_limit_exceeded lockouts (see Decision 10).
+
+DECISION 8: How do we make each check atomic?
+---------------------------------------------
+Problem: the request flow (Decision 7, check first) is read -> decide -> write.
+  a) Race between app instances (same client, same moment):
+       both HLEN see 4 (limit 5) -> both allow -> both HSET -> 6 pass
+       -> over-allowing: limit broken
+  b) Crash between HSET and HEXPIRE:
+       field written without a TTL -> never expires -> count permanently +1
+Requirement: read + decide + write + expire happen as ONE step in Redis,
+             across ALL rules of the policy.
+
+Options:
+  A) MULTI / EXEC         - Redis transaction; commands queued, run together
+  B) WATCH + MULTI        - optimistic locking; abort and retry if key changed
+  C) Distributed lock     - SET lock NX -> work -> release
+  D) Lua script           - EVAL / EVALSHA; Redis runs the script start to finish
+  E) Redis Functions      - same Lua, loaded into Redis once as a named library
+
+Pros / Cons:
+  MULTI/EXEC    - Cannot DECIDE: HLEN's answer arrives only after EXEC,
+                  by which time HSET has already run -> does not fit
+  WATCH         + Correct
+                - 3+ round trips per request
+                - Under load, many requests abort and retry -> gets SLOWER
+                  exactly when rate limiting matters most
+  Lock          + Correct
+                - 3+ round trips; requests wait while the lock is held
+                - Crash while holding the lock -> everyone waits for lock expiry
+                - Safe release needs a Lua script anyway
+  Lua script    + Correct: Redis runs one script at a time, nothing slips in between
+                + 1 round trip, regardless of number of rules
+                + Stays fast under load (no retries, no locks)
+                + Also closes the HSET/HEXPIRE crash gap
+                + All limiting logic isolated in one small script
+                - Script must stay short (Redis is blocked while it runs);
+                  ours is ~40 lines, fine
+  Functions     + Same as Lua script
+                + Logic can change WITHOUT redeploying the app
+                - Extra ops step: library must be loaded into Redis
+
+DECIDED: Lua script (D).
+  Reasons: already familiar with Lua scripts in apps; limiting logic lives
+           in one isolated script, separate from decorator/policy code.
+  Note: the script ships with the app, so changing it is still a deploy.
+        If logic must change without redeploy later -> move to Redis Functions
+        (same Lua code).
+
+Script contract:
+  KEYS = rule hashes (1 to 3) + lockout key + strikes key (Escalating only)
+  ARGV = limits, window seconds, request uuid,
+         lockout params (duration for Lockout/Random; base, factor, max,
+         reset_after, jitter_multiplier for Escalating)
+  Logic: see "Full script flow" in Decision 10.
+  - UUID and all random numbers generated in Python and passed in
+    (script stays deterministic)
+  - Load once, call via EVALSHA (Redis caches the script by its hash)
+  - Script call fails (Redis down / error) -> apply policy's on_cache_failure
+
+DECISION 8A: Hash tags for Redis Cluster compatibility
+------------------------------------------------------
+Problem: in Redis Cluster, a script may only touch keys on the SAME server.
+         A policy's 1-3 rule hashes could land on different servers -> script fails.
+Options:
+  A) No hash tags   - works only on single Redis
+  B) Hash tags      - wrap the shared part of the key in {}; Redis Cluster places
+                      keys by the {...} part only, so they land together
+
+Pros / Cons:
+  No hash tags  + Slightly simpler keys
+                - Moving to Redis Cluster later breaks the script
+  Hash tags     + Works on single Redis AND Redis Cluster
+                + Zero cost on single Redis ({} are just characters there)
+
+DECIDED: Hash tags from day one. Single Redis vs Cluster stays open.
+  Per endpoint: rl:{<endpoint>:<identity_type>:<hash>}:<window>
+  Budget:       rl:{budget:<budget_name>:<identity_type>:<hash>}:<window>
+  Example:
+    rl:{/login:ip:9f86d081884c7d65}:minute
+    rl:{/login:ip:9f86d081884c7d65}:hour
+    rl:{/login:ip:9f86d081884c7d65}:day
+
+
+
+DECISION 9: How is identity resolved?
+-------------------------------------
+Options:
+  A) Built-ins only (IP, USER, API_KEY)
+  B) Built-ins + custom resolver
+
+DECIDED: B - built-ins + custom resolver, all as the SAME kind of object.
+  Identity = name + resolver(ctx) -> str
+    Predefined: IP, USER, API_KEY (resolver built in)
+    Custom:     Identity(name="tenant", resolver=my_fn)
+  Key building just calls each part's resolver; no special case for custom.
+  Names are unique: reserved names (ip, user, api_key) and duplicates
+  rejected at startup.
+
+
+DECISION 9A: What is the custom resolver's signature?
+-----------------------------------------------------
+Options:
+  A) Positional args / *args, **kwargs
+  B) One context object: fn(ctx: IdentityContext) -> str
+
+Pros / Cons:
+  Args/kwargs     - Adding a parameter later breaks existing resolvers
+                  - Not discoverable; easy to misuse
+  Context object  + Adding fields later never breaks existing resolvers
+                  + Typed: autocomplete shows every available field
+                  + Standard pattern (FastAPI Request, Starlette scope)
+
+DECIDED: One context object.
+  IdentityContext fields:
+    request          Starlette Request (escape hatch)
+    route_path       route TEMPLATE, e.g. /users/{user_id} (not the real URL)
+    method           e.g. POST
+    client_ip        already resolved, proxy-aware (users must not parse
+                     X-Forwarded-For themselves - classic security bug)
+    path_params      e.g. {"user_id": "42"}
+    headers
+    endpoint_kwargs  resolved endpoint arguments, INCLUDING the validated
+                     request model, e.g. ctx.endpoint_kwargs["body"].username
+    policy_name      which policy / budget is asking
+  Note: decorator wraps the endpoint, so FastAPI has already parsed and
+        validated the body -> no re-reading of the request body.
+        Trade-off: limit checked AFTER validation; malformed requests never count.
+
+
+DECISION 9B: What if a resolver returns an invalid identity?
+------------------------------------------------------------
+Custom resolver:
+  Must return a non-empty str.
+  Other type, empty string, or exception -> 500 to the client
+                                         + custom error raised/logged in backend
+  Reason: this is a bug in the resolver; fail loudly.
+  Empty string is invalid: all such requests would share ONE bucket.
+
+Built-in resolvers with missing identity (e.g. USER, nobody logged in):
+  Not a bug - a normal situation; 500 would be wrong.
+  Options:
+    A) 401 Unauthorized
+    B) Fall back to IP
+  Pros / Cons:
+    401          + Key structure stays static: key_by=USER always gives user: keys
+                 + Honest: endpoint requires that identity
+                 - Anonymous users cannot use that endpoint
+    Fallback IP  + Anonymous users still limited
+                 - Key structure changes per request (user: or ip:) -> unpredictable
+
+DECIDED: 401.
+  Reason: keys must be static in structure for a given policy.
+
+
+DECISION 9C: How are unsafe characters in identity values handled?
+------------------------------------------------------------------
+Problem: values like "a}b:c" break the key format, including {} hash tags.
+Options:
+  A) Hash the value (SHA-256, truncated)
+  B) Escape special characters
+
+Pros / Cons:
+  Hash    + Always safe, whatever the input
+          + Fixed length: long identities (emails, API keys) become short keys
+          - Value not readable when inspecting Redis
+  Escape  + Readable
+          - Easy to get wrong; one missed character breaks keys
+          - Long identities -> long keys
+
+DECIDED: Hash.
+  Hash ONLY the value; identity type stays readable.
+  SHA-256, first 16 hex chars (64 bits) - collisions practically impossible.
+  Example: rl:{/login:user:9f86d081884c7d65}:minute
+
+
+DECISION 9D: Can identities be combined?
+----------------------------------------
+Options:
+  A) Single identity only
+  B) Composite via Python Flag enum
+  C) Composite via Identity objects supporting | (implement __or__)
+
+Pros / Cons:
+  Single         + Simplest
+                 - Cannot express "per user per device" style limits
+  Flag enum      + Built-in | syntax
+                 - Members are just numbers: cannot carry a custom resolver or name
+                 - Custom needs extra policy params (custom_resolver, custom_name)
+                 - Only ONE custom per policy (CUSTOM is a single member)
+  Identity |     + Same | syntax: key_by = IP | USER | tenant
+                 + Built-ins and customs are the same kind of object
+                 + Any number of customs, each carrying its own name + resolver
+
+Composite identity in general:
+  + Only NARROWS identity; never collides with single-identity keys
+    (type segment differs: ip vs ip|user)
+  + Key structure stays static for a given policy
+  - Narrower = more buckets = more total budget:
+    IP|USER on login -> attacker rotating IPs gets fresh tries on the
+    same account. Use for fairness, NOT brute-force protection.
+
+DECIDED: C - Identity objects supporting |; customs fully combinable.
+  Key: rl:{<endpoint>:ip|tenant|user:<hash>}:<window>
+  Rules:
+    - Parts sorted by NAME when building the key
+      -> IP|tenant and tenant|IP give the same key
+    - Values joined unambiguously before hashing: "ip=<v>\ntenant=<v>\nuser=<v>"
+      (naive concat collides: "1.2.3.4"+"15" == "1.2.3.41"+"5")
+    - Any part missing -> 401 (built-in) or 500 (custom), per 9B
+
+
+
+DECISION 10: What happens when a limit is exceeded?
+---------------------------------------------------
+Parameter: on_limit_exceeded (pairs with on_cache_failure)
+Options:
+  Reject()                 - respond 429
+  Lockout(...)             - 429 now AND block all requests for a fixed time
+  RandomLockout(...)       - same, duration random within a range
+  EscalatingLockout(...)   - same, duration grows with repeat offenses
+
+Pros / Cons:
+  Reject              + Simple; client unblocked as soon as old requests age out
+                      - Hammering costs the attacker nothing
+  Lockout             + Punishes the attacker; memory bounded (one key per offender)
+                      - Real user who crosses the limit is blocked the full time
+  RandomLockout       + Spreads unlock moments (no thundering herd of bots)
+                      + With Retry-After hidden, also hides the unlock time
+                      - Less predictable for real users
+  EscalatingLockout   + First offense mild, repeat offenders shut out
+                      - Needs a strikes key + more parameters
+
+DECIDED: Configurable per policy via on_limit_exceeded.
+  Values are small classes, not an Enum (they carry parameters):
+    Reject()
+    Lockout(seconds, report_retry_after=True)
+    RandomLockout(min, max, report_retry_after=True)
+    EscalatingLockout(base, factor, max, jitter, reset_after,
+                      report_retry_after=True)
+  All lockout types respond 429.
+  Random numbers are generated in Python and passed to the script
+  (script stays deterministic, same rule as the request UUID).
+
+
+DECISION 10A: When is Retry-After reported?
+-------------------------------------------
+Note: Retry-After is OPTIONAL for 429 (RFC 6585: "may include").
+Options:
+  A) Always
+  B) Never
+  C) Only for lockouts, controlled by report_retry_after
+
+Pros / Cons:
+  Always       - Plain Reject needs the exact time: scan TTLs of up to <limit>
+                 fields on every rejection; costly during an attack
+  Never        - Locked-out clients can't know how long the lock lasts
+  Lockout only + Reject stays zero-cost
+               + Lockout value is free: the lockout key's TTL
+               + Per policy: sensitive endpoints can hide it from attackers
+
+DECIDED: C.
+  Reject: never reports Retry-After (no attribute).
+    Con: clients must guess when to retry; well-built clients use
+         exponential backoff, and under Decision 7 (Y) retries cost only
+         an HLEN check, no memory.
+  Lockouts: report_retry_after attribute, default True.
+    True  -> Retry-After = remaining TTL of the lockout key
+    False -> omitted (hides unlock time; with RandomLockout / jitter the
+             attacker cannot predict it at all)
+
+
+DECISION 10B: How does EscalatingLockout escalate?
+--------------------------------------------------
+Steps definition:
+  A) Explicit list: steps=[60, 300, 900, 3600]
+  B) Formula: base, factor, max -> base x factor^(strike-1), capped at max
+DECIDED: Formula - uses the strike count directly.
+
+At the cap:
+  A) Cycle: reset strikes to 0 at the cap -> 60,120,240,480,60,120...
+  B) Stay at max: remain at the cap until forgiven -> 60,120,240,480,480,480...
+  Pros / Cons:
+    Cycle        + Gentler, fully predictable
+                 - Persistent attacker gets periodic relief
+                   (avg 225s per strike vs 480s, with base 60 factor 2 max 480)
+    Stay at max  + Harsh exactly on persistent offenders
+                 + One-off slips never reach the cap, so real users unaffected
+DECIDED: Stay at max. Strike count stops at the cap level (does not grow further).
+
+Forgiveness (reset_after):
+  reset_after = TTL of the strikes key.
+  Each new strike: strikes + 1 (up to cap level) AND refresh the TTL.
+  Strikes are deleted only after reset_after passes with NO new strike.
+  Needed even with stay-at-max: otherwise a one-time offender's strikes
+  live forever (memory leak + unfair escalation much later).
+  Validation at policy creation: reset_after > max
+    (otherwise strikes could expire DURING a lock -> escalation never builds)
+
+Jitter:
+  duration = min(base x factor^(strike-1) x jitter_multiplier, max)
+  Jitter applied BEFORE the clamp, so max is a true ceiling.
+  Python passes only jitter_multiplier (e.g. 0.93); the script computes the
+  step, because the strike count lives in Redis.
+
+Example (base=60, factor=2, max=480, reset_after=3600):
+  10:00  strike 1 -> 60s lock     strikes TTL -> 11:00
+  10:02  strike 2 -> 120s lock    strikes TTL -> 11:02
+  10:05  attacker stops
+  11:02  strikes key expires -> forgiven
+  14:00  slips again -> strike 1 -> 60s
+
+
+Keys (same hash tag as the rule hashes -> one atomic script, see 8A):
+  rl:{<tag>}:minute | hour | day    rule hashes
+  rl:{<tag>}:lockout                TTL = lock duration
+  rl:{<tag>}:strikes                EscalatingLockout only, TTL = reset_after
+
+Full script flow:
+  1. Lockout key exists -> REJECT (Retry-After = its TTL if reported)
+     (no strike added: hammering during a lock does not escalate further)
+  2. Any rule over its limit -> REJECT, write nothing to rule hashes;
+       Reject            -> done
+       Lockout / Random  -> SET lockout key with TTL = duration
+       Escalating        -> strikes +1 (capped), refresh strikes TTL,
+                            compute duration, SET lockout key
+  3. All rules pass -> HSET + HEXPIRE on every rule hash -> ALLOW
+
+Validation at policy creation (EscalatingLockout):
+  - base > 0, factor >= 1, base <= max
+  - reset_after > max
+  - jitter between 0 and 1 (e.g. 0.1 = ±10%)
