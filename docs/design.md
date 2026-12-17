@@ -81,7 +81,7 @@ publishable on its own. An app uses it like any third-party library.
                       body in the error shape + retry_after field AND Retry-After header
                       (always together); NOSCRIPT -> reload the same script, retry once;
                       reset only via limiter.flush() (never at startup); v1 builds
-                      Reject, Lockout, RandomLockout (EscalatingLockout later).
+                      Reject, Lockout, RandomLockout and EscalatingLockout (20E, revised).
   Updated for 20    - Decisions 8, 10, 10A.
   Decision 16 (new) - the decorator wraps async AND sync endpoints; sync ones run in a
                       thread pool, exactly as the framework would run them.
@@ -91,6 +91,124 @@ publishable on its own. An app uses it like any third-party library.
                       "@rate_limit" elsewhere in this document is short for
                       @limiter.rate_limit.
   Updated for 21    - Core concepts (Decorator), Decisions 6B, 6C, 19, 20A.
+  Decision 22 (new) - the wrapper gets the Request through a hidden parameter added to
+                      its signature when the endpoint has none; an endpoint's own
+                      Request parameter is reused; the endpoint never sees the hidden one.
+  Updated for 22    - Decisions 9A, 17.
+  Decision 23 (new) - outcome detection: returned Response -> HTTPException -> status
+                      set on the injected Response (hidden parameter, as in 22) ->
+                      the matched route's status_code -> 200.
+  Updated for 23    - Decisions 13B, 13D, 22.
+  Decision 24 (new) - exceptions the app turns into a 4xx: a library OUTCOME MIDDLEWARE,
+                      installed by bind, reads the FINAL response status and runs the
+                      after-phase; the wrapper hands it the request uuid and exact keys
+                      through the ASGI scope; supersedes Decision 23 (no hidden Response).
+  Updated for 24    - Decisions 4, 8, 13B, 13D, 19, 22, 23 (marked superseded).
+  Decision 25 (new) - 429 and 401 are library exceptions (RateLimited, MissingIdentity);
+                      bind installs default handlers (20B shape) unless the app has
+                      registered its own handler for that exception class.
+  Updated for 25    - Decisions 9B, 20B.
+  Decision 26 (new) - count / failure_statuses (and reset_on_success) of a shared limit
+                      live on the Budget, not on @limiter.shared_rate_limit.
+  Updated for 26    - Decisions 6A, 6C, 13B.
+  Decision 27 (new) - default_policy is optional; @limiter.rate_limit() without one
+                      -> error when the decorator is applied (import time).
+  Updated for 27    - Decisions 3, 20A.
+  Decision 28 (new) - each on_limit_exceeded object builds its own script arguments
+                      (script_args()); the script has generic branches reject /
+                      lockout(duration) / escalate(...), not one per class.
+  Updated for 28    - Decisions 8, 10.
+  Decision 29 (new) - EscalatingLockout(base, mode, max, max_jitter, reset_after): the mode
+                      object (LinearLockoutMode(step) | ExponentialLockoutMode(factor)) turns base / max into
+                      a list of steps once, in Python; the script picks
+                      steps[min(strike, #steps)]; at most 20 steps.
+  Updated for 29    - Decisions 8, 10, 10B, 12.
+  Decision 30 (new) - script arguments: one JSON object per policy, a list of them as
+                      ARGV; branch names reject / lockout / escalate; every lockout
+                      sends a durations list; max_jitter in [0, 0.5]; EscalatingLockout
+                      moves into v1; escalation limited to 20 steps (Decision 29).
+  Updated for 30    - Decisions 10, 10A, 10B, 20, 20E, 28, 29.
+  Decision 31 (new) - IdentityContext has no policy_name: identity resolution is
+                      policy-agnostic; one context per request, shared by all policies.
+  Updated for 31    - Decision 9A.
+  Decision 32 (new) - request id = secrets.token_urlsafe(16): 128 random bits in 22
+                      bytes (base64url); fixed by the library, not configurable.
+  Updated for 32    - Decisions 5C, 24.
+  Decision 33 (new) - identity internals: Identity = sorted tuple of internal components
+                      of three kinds (request_based / argument_based / custom); value
+                      hashed as kind[name]value joined by ":"; compared by component
+                      names; library-generated helper names; reserved names for custom;
+                      custom resolver rules; only Identity is public and pipeable.
+  Updated for 33    - Decisions 9, 9B, 9D, 11, 15, 18A.
+  Decision 34 (new) - from_path reads the RAW path value (validated value: from_argument);
+                      from_body dropped; from_model(field, model=M) finds the ONE endpoint
+                      argument whose type is exactly M; name model.<Model>.<field>; new kind
+                      model_based; from_argument gains an optional argument_type check.
+  Updated for 34    - Decisions 9, 15, 17, 33B.
+  Decision 35 (new) - from_argument reads a WHOLE endpoint argument; the attribute
+                      parameter is removed (objects: from_model or a custom identity).
+  Updated for 35    - Decisions 9, 15, 17, 34.
+  Decision 36 (new) - one list of supported identity value types (str, int not bool,
+                      UUID, StrEnum, IntEnum) in IdentityConstants; checked for values,
+                      annotations, argument_type and field_type; IP values must be str and
+                      a valid IP address.
+  Updated for 36    - Decisions 9B, 18, 18A, 33E.
+  Decision 37 (new) - rule shortcuts MinuteRule(n) / HourRule(n) / DayRule(n): a Rule with
+                      its window fixed; resolvers are built by the Identity factories and
+                      injected into components (not built by the components).
+  Updated for 37    - Decisions 5D, 33.
+  Decision 38 (new) - Policy(name, key_by, *rules, on_limit_exceeded=Reject(),
+                      on_cache_failure=FAIL_CLOSED, reset_on_success=False); name checked
+                      like identity names; rules returned in minute/hour/day order; four
+                      policy errors.
+  Updated for 38    - Decisions 5A, 11, 13E, 14, 17.
+  Decision 39 (new) - a budget is a named PolicySet: Budget(name, *policies, count,
+                      failure_statuses); PolicySet checks at least one policy, all Policy,
+                      names unique, then identities unique; failure_statuses 4xx only.
+                      Updated: PolicySet also checks the count cap and key clashes
+                      (42), and stores its policies sorted by identity (kind order,
+                      then name); failure_statuses are checked by a shared
+                      validate_failure_statuses (also used by the decorator).
+  Updated for 39    - Core concepts, Decisions 6A, 11, 26.
+  Decision 40 (new) - components compared by the source of their value (custom: by
+                      name + resolver, revised); identities by class + components; components ordered
+                      by kind then name; | checks count cap, then names, then
+                      components; IP and IP.from_argument are different identities.
+                      Revised: custom components compare class + name + resolver, so
+                      Identity("id1", f) and Identity("id2", f) are different; the
+                      same-keys case is left to the (kind, name) check of Decision 42.
+  Updated for 40    - Decisions 9D, 11, 18A, 33A, 33C, 33D, 41.
+  Decision 41 (new) - the name of a custom identity stays mandatory: it keeps keys
+                      independent of how the resolver is named or where it lives.
+  Updated for 41    - (none; confirms Decisions 9, 33D, 33E)
+  Decision 42 (new) - keys stay identity-based (no policy name, no index); PolicySet
+                      also refuses two identities with the same (kind, name) tuple; the
+                      policy name becomes optional: Policy(key_by, *rules, name=None, ...)
+                      defaulting to key_by.name.
+  Updated for 42    - Decisions 5A, 6A, 11, 13E, 14, 17, 38A, 38C, 39A.
+  Decision 43 (new) - an endpoint joins a budget only by the Budget OBJECT
+                      (@limiter.shared_rate_limit(budget)), never by a name string; the
+                      budget name stays mandatory and user-given (it is in the key);
+                      names are unique per limiter (6B). Same name, another object
+                      -> DuplicateBudgetNameError, even if identical (43C).
+  Updated for 43    - Decision 6B.
+  Decision 44 (new) - budgets register with the limiter automatically when a decorator
+                      uses them (preferred); limiter.add_budget(budget) also registers
+                      (idempotent for the same object); limiter.get_budget(name) looks
+                      one up (UnknownBudgetError, a KeyError); bind logs a warning for
+                      registered budgets no endpoint uses. Decorator stays object-only.
+  Updated for 44    - Decisions 6B, 43A.
+  Decision 45 (new) - unlock (after v1): limiter.unlock_endpoint(route_template, values)
+                      and limiter.unlock_budget(budget, values) - a Python call, no
+                      library route; unlocks every policy whose identity the values
+                      fully cover; nothing covered -> error, never "unlock all".
+  Decision 46 (new) - no public object for endpoint limits: @limiter.rate_limit(
+                      *policies, count=..., failure_statuses=...) stays as it is.
+  Decision 47 (new) - exempt: a predicate that makes a request skip the whole limit;
+                      limiter-wide default (RateLimiter(exempt=...)) and per decorator
+                      (rate_limit and shared_rate_limit); None inherits, a function
+                      replaces, False exempts nobody; not on Policy or Budget.
+  Updated for 47    - Decisions 6C, 26.
 ```
 
 ## CORE CONCEPTS
@@ -101,7 +219,8 @@ Rule     = one limit, a pure filter. Has: limit, window. No identity.
 Policy   = a set of rules + how to apply them.
            Has: name, key_by (Identity), rules, on_cache_failure, on_limit_exceeded.
            Example: login_protection = key_by IP, rules [5/min, 20/hour], Lockout(900)
-Budget   = a named policy shared by several endpoints (one set of counts).
+Budget   = a named set of policies (a PolicySet) shared by several endpoints: all of
+           them read and write the same counters (Decision 39).
 Identity = name + resolver(ctx) -> str + shared flag + claimed flag. Built-in IP
            (the only one the library can prove), helpers or custom; combinable
            with | (see Decisions 9, 15, 17).
@@ -173,6 +292,7 @@ Options:
 DECIDED: Decorator with one or more policy objects.
          @rate_limit(policy, ...) -> uses those policies (see Decision 11)
          @rate_limit()            -> falls back to ONE app-wide default policy
+                                     (none configured -> error at import, Decision 27)
 ```
 
 ## DECISION 4: Are undecorated routes limited?
@@ -192,6 +312,8 @@ Pros / Cons:
 
 DECIDED: Opt-in. Only decorated endpoints are enforced.
 Reason: other endpoints may use pre-existing libraries.
+  Note (Decision 24): bind adds one middleware, but it limits nothing; it only reads the
+  final status of requests a decorated endpoint marked. Undecorated routes are untouched.
 ```
 
 ## DECISION 5: Counting model - fixed counter or sliding window log?
@@ -239,6 +361,7 @@ Pros / Cons:
 DECIDED: Per policy only (C).
   Rule   = (limit, window)          - pure filter, no key_by
   Policy = key_by + rules + on_cache_failure + on_limit_exceeded
+  Written as Policy(key_by, *rules, name=None, ...) (Decisions 38, 42)
   One decorator per endpoint: @rate_limit(policy, ...). No stacking.
   Mixed identities: never inside one policy; on one endpoint via several policies,
   each with its own identity (see Decision 11).
@@ -282,7 +405,8 @@ DECIDED: Hash per rule (C).
 Options:
   A) HLEN + 1
   B) max + 1
-  C) Unique id (UUID or timestamp + random)
+  C) Unique id (UUID or timestamp + random; format decided later:
+     secrets.token_urlsafe(16), see Decision 32)
 
 Pros / Cons:
   HLEN + 1   - BUG: old fields expire, HLEN drops, the new name collides with a
@@ -290,12 +414,14 @@ Pros / Cons:
                Example: {1,2,3} -> "1" expires -> HLEN=2 -> writes "3" again -> count stays 2
   max + 1    - Hash doesn't track its max; must read all fields (slow)
              - Two instances can read the same max and write the same name -> collision
-  Unique id  + No reads needed, no collisions
+  Unique id  + No reads needed, no collisions (chances per format: Decision 32)
              + Names carry no meaning; only HLEN matters
 
 DECIDED: Unique id.
   One id per request, shared by every rule hash of every policy of the decorator.
   It also lets the after-phase take exactly this request back (refund, Decision 13).
+  Format: secrets.token_urlsafe(16) (Decision 32). "uuid" / "request uuid" elsewhere
+  in this document means this id.
 ```
 
 ## DECISION 5D: Which windows are allowed, and how do they appear in the key?
@@ -323,6 +449,7 @@ DECIDED: Fixed set (A).
     - Each window used at most once (duplicates would share one hash -> double count)
     - 1 to 3 rules per policy
   Adding a new window later = adding one Enum member (deliberate change)
+  Shortcuts: MinuteRule(n), HourRule(n), DayRule(n) = Rule(n, <that window>) (Decision 37)
 
 Key layout: final format in 8A (hash tags), 9C (hashed identity value) and 19
 (endpoint code).
@@ -402,10 +529,15 @@ Pros / Cons:
                       rl:budget:auth:user:..., not rl:budget:auth:ip:...
 
 DECIDED: Budget owns the policy.
-  Budget = name + key_by + rules + on_cache_failure + on_limit_exceeded
+  REVISED by Decision 39: a budget owns a fixed SET of policies (one or more, each with
+  its own identity). The reasoning above still holds: the budget still means exactly one
+  thing, now one set of limits; endpoints only join, they never bring policies.
+  Budget = name + policies (a PolicySet) + count + failure_statuses (Decisions 26, 39)
   Example:
-    auth = Budget(name="auth", key_by=ip,
-                  rules=[Rule(5, Window.MINUTE), Rule(20, Window.HOUR)])
+    auth_ip   = Policy(IP, MinuteRule(5), HourRule(20))
+    auth_user = Policy(USERNAME, HourRule(20))
+    auth      = Budget("auth", auth_ip, auth_user,
+                       count=CountMode.FAILURES, failure_statuses={401})
 ```
 
 ## DECISION 6B: How are Budget names kept unique?
@@ -427,6 +559,11 @@ DECIDED: Registry, fail at startup.
   Reason: the name decides sharing, so a clash or typo must fail loudly.
   The registry belongs to the limiter instance (Decision 21): names are unique per
   limiter; two limiters keep separate registries.
+  Decision 43: budgets are joined by object, never by name; the name is mandatory.
+  Decision 44: registration is automatic in the decorator, or explicit with
+  limiter.add_budget(budget); limiter.get_budget(name) looks a budget up.
+  Two limiters on the same Redis and the same key prefix cannot see each other's
+  registries: a budget name used by both would share keys - the prefix separates them.
 ```
 
 ## DECISION 6C: How does an endpoint attach a policy or a budget?
@@ -454,6 +591,10 @@ DECIDED: Separate decorators (C).
   @shared_rate_limit(budget)   -> shared via budget
   Both are methods of the limiter: @limiter.rate_limit(...),
   @limiter.shared_rate_limit(budget) (Decision 21).
+  shared_rate_limit takes only the budget; how it counts is part of the Budget
+  (Decision 26).
+  Revised by Decision 47: both decorators also take exempt=... (who is limited is
+  endpoint logic); shared_rate_limit still takes no counting arguments.
 
   Stacking guard (needed in ANY option):
     The first decorator marks the function; a second rate-limit decorator on
@@ -574,8 +715,10 @@ DECIDED: Lua script (D).
 Script contract:
   KEYS = for EACH policy: rule hashes (1 to 3) + lockout key + strikes key (Escalating only)
   ARGV = per policy: limits, window seconds, on_limit_exceeded type + params
-         (duration for Lockout/Random; base, factor, max, reset_after,
-         jitter_multiplier for Escalating); one request uuid for the whole call
+         (a durations list for every lockout: [duration] for Lockout/Random, the
+         jittered steps for Escalating, plus reset_after for Escalating, Decisions
+         29, 30A); one request uuid for the whole call
+         Each on_limit_exceeded object builds its own part (Decision 28).
   Logic: see "Full script flow" in Decision 11.
   - UUID and all random numbers generated in Python and passed in
     (script stays deterministic)
@@ -584,8 +727,9 @@ Script contract:
     again and retry once (Decision 20)
   - Script call fails (Redis down / error) -> apply on_cache_failure
     (several policies: FAIL_CLOSED wins, see Decision 11)
-  - A second, separate atomic call runs AFTER the endpoint (refund / reset,
-    Decision 13); on_cache_failure does not apply to it (best effort).
+  - A second, separate atomic call runs AFTER the response is sent, from the outcome
+    middleware (refund / reset, Decisions 13, 24); on_cache_failure does not apply to
+    it (best effort).
 ```
 
 ## DECISION 8A: Hash tags for Redis Cluster compatibility
@@ -628,16 +772,18 @@ DECIDED: B - built-ins + custom resolver, all as the SAME kind of object.
                or IP.from_argument("client_ip"): the app's own resolved IP from an
                endpoint argument, same flags (Decision 18A)
     Helpers:    Identity.from_header(...), from_cookie(...), from_query(...),
-                from_path(...), from_body(...), from_authorization(...),
+                from_path(...), from_model(...), from_authorization(...),
                 from_argument(...)                                   (Decisions 15, 17)
-                e.g. a verified user: Identity.from_argument("current_user",
-                attribute="id", shared=False, claimed=False)
+                e.g. a verified user id: Identity.from_argument("user_id",
+                shared=False, claimed=False)
     Custom:     Identity(name="tenant", resolver=my_fn)
                   -> shared=True, claimed=True (defaults: safe)
-                Identity.from_body("username", shared=False)
+                Identity.from_model("username", model=LoginRequest, shared=False)
                   -> explicit opt-in to not shared; still claimed=True
   Key building just calls each part's resolver; no special case for custom.
   Names are unique: the reserved name (ip) and duplicates rejected at startup.
+  Internals (Decision 33): an Identity holds internal components of three kinds
+  (request_based, argument_based, custom); only Identity is public.
 ```
 
 ## DECISION 9A: What is the custom resolver's signature?
@@ -656,7 +802,8 @@ Pros / Cons:
 
 DECIDED: One context object.
   IdentityContext fields:
-    request          Starlette Request (escape hatch)
+    request          Starlette Request (escape hatch); always available, even if the
+                     endpoint declares no Request parameter (Decision 22)
     route_path       route TEMPLATE, e.g. /users/{user_id} (not the real URL)
     method           e.g. POST
     client_ip        request.client.host: proxy headers are resolved by the server
@@ -666,7 +813,8 @@ DECIDED: One context object.
     headers
     endpoint_kwargs  resolved endpoint arguments, INCLUDING the validated
                      request model, e.g. ctx.endpoint_kwargs["body"].username
-    policy_name      which policy / budget is asking
+  (policy_name removed, Decision 31: an identity is policy-agnostic, so the context is
+   built ONCE per request and shared by every policy of the endpoint)
   Note: decorator wraps the endpoint, so FastAPI has already parsed and
         validated the body -> no re-reading of the request body.
         Trade-off: limit checked AFTER validation; malformed requests never count.
@@ -698,6 +846,12 @@ header or cookie):
 
 DECIDED: 401.
   Reason: keys must be static in structure for a given policy.
+  Refined (Decision 33): a custom resolver must take exactly one parameter (checked at
+  creation); values of the supported types (Decision 36) are accepted and turned into
+  str; None or
+  "" -> 500; a custom resolver that raises MissingIdentity itself gives a 401.
+  Raised as the library exception MissingIdentity; default handler -> 401, the app may
+  register its own (Decision 25).
 ```
 
 ## DECISION 9C: How are unsafe characters in identity values handled?
@@ -753,10 +907,16 @@ Composite identity in general:
 DECIDED: C - Identity objects supporting |; customs fully combinable.
   Key: rl:{<endpoint_code>:ip|tenant|user:<hash>}:<window>
   Rules:
-    - Parts sorted by NAME when building the key
+    - Parts sorted by KIND (request_based, argument_based, model_based, custom), then
+      by NAME, when building the key (Decision 40)
       -> IP|tenant and tenant|IP give the same key
-    - Values joined unambiguously before hashing: "ip=<v>\ntenant=<v>\nuser=<v>"
-      (naive concat collides: "1.2.3.4"+"15" == "1.2.3.41"+"5")
+    - Values joined before hashing as kind[name]value, in that order, joined by ":"
+      e.g. "request_based[ip]1.2.3.4:model_based[model.LoginRequest.username]alice"
+      (Decisions 33, 40)
+      (naive concat collides: "1.2.3.4"+"15" == "1.2.3.41"+"5"; the fixed
+       kind[name] prefix of every part prevents that)
+    - Key segment = component names joined by "|" (no spaces), in the same order,
+      e.g. ip|model.LoginRequest.username
     - Any part missing -> 401 (built-in) or 500 (custom), per 9B
     - Shared-ness of a composite: shared ONLY if ALL its parts are shared
       (one non-shared part pins the bucket to a single caller), see 13E
@@ -790,11 +950,12 @@ DECIDED: Configurable per policy via on_limit_exceeded.
     Reject()
     Lockout(seconds, report_retry_after=True)
     RandomLockout(min, max, report_retry_after=True)
-    EscalatingLockout(base, factor, max, jitter, reset_after,
+    EscalatingLockout(base, mode, max, max_jitter, reset_after,  (mode: Decision 29)
                       report_retry_after=True)
   All lockout types respond 429 (response format: Decision 20).
-  v1 builds Reject, Lockout and RandomLockout; EscalatingLockout is fully designed
-  (10B, 12) and built later (Decision 20).
+  v1 builds all four: Reject, Lockout, RandomLockout and EscalatingLockout
+  (Decision 20E, revised).
+  Each value builds its own script arguments (script_args(), Decision 28).
   Random numbers are generated in Python and passed to the script
   (script stays deterministic, same rule as the request UUID).
   Lockout / RandomLockout / EscalatingLockout are refused at startup on a policy
@@ -825,7 +986,7 @@ DECIDED: C.
          an HLEN check, no memory.
   Lockouts: report_retry_after attribute, default True.
     True  -> Retry-After = remaining TTL of the lockout key
-    False -> omitted (hides unlock time; with RandomLockout / jitter the
+    False -> omitted (hides unlock time; with RandomLockout / max_jitter the
              attacker cannot predict it at all)
   "Reported" means BOTH the Retry-After header and the retry_after field of the
   429 body, always together; "omitted" means neither (Decision 20).
@@ -838,6 +999,9 @@ Steps definition:
   A) Explicit list: steps=[60, 300, 900, 3600]
   B) Formula: base, factor, max -> base x factor^(strike-1), capped at max
 DECIDED: Formula - uses the strike count directly.
+  REVISED by Decision 29: a mode object (Linear / Exponential) builds the list of
+  steps in Python; the script uses the list. ExponentialLockoutMode(2) gives the same durations
+  as this formula with factor 2.
 
 At the cap:
   A) Cycle: reset strikes to 0 at the cap -> 60,120,240,480,60,120...
@@ -861,13 +1025,14 @@ Forgiveness (reset_after) - see Decision 12:
   Strikes can never expire during a lock (their TTL always covers the lock),
   so no reset_after > max rule is needed.
 
-Jitter:
-  duration = min(base x factor^(strike-1) x jitter_multiplier, max)
+Jitter (Decision 29):
+  Python, per call: durations[i] = max(1, min(round(steps[i] x m), max)),
+                    m = uniform(1 - max_jitter, 1 + max_jitter)
   Jitter applied BEFORE the clamp, so max is a true ceiling.
-  Python passes only jitter_multiplier (e.g. 0.93); the script computes the
-  step, because the strike count lives in Redis.
+  Python passes the jittered durations list; the script only picks
+  durations[min(strike, #durations)], because the strike count lives in Redis.
 
-Example (base=60, factor=2, max=480, reset_after=3600):
+Example (base=60, mode=ExponentialLockoutMode(2), max=480, reset_after=3600):
   10:00  strike 1 -> 60s lock (until 10:01)    strikes TTL 60+3600  -> 11:01
   10:02  strike 2 -> 120s lock (until 10:04)   strikes TTL 120+3600 -> 11:04
   10:05  attacker stops
@@ -888,9 +1053,10 @@ Full script flow: see Decision 11 (one flow for one or more policies).
   3. Otherwise -> this policy passes
 
 Validation at policy creation (EscalatingLockout):
-  - base > 0, factor >= 1, base <= max
+  - base > 0, base <= max; mode rules and the 20-step limit: Decision 29
   - reset_after > 0 (forgiveness starts after the lock ends, see Decision 12)
-  - jitter between 0 and 1 (e.g. 0.1 = ±10%)
+  - max_jitter between 0 and 0.5 (e.g. 0.1 = ±10%); jitter is small noise: at 1 the
+    multiplier could reach 0 and the lock would vanish (Decision 30)
 ```
 
 ## DECISION 11: Can one endpoint be limited by more than one identity?
@@ -928,35 +1094,41 @@ DECIDED: C - one decorator, several policies. Still no stacking.
   (count / failure_statuses: see Decision 13)
   @rate_limit()  -> app-wide default policy (unchanged)
   Budgets stay separate: @shared_rate_limit(budget) is not mixed with policies.
+  The policies of one endpoint, and of one budget, form a PolicySet (Decision 39),
+  which enforces the different-identity rule below.
 
   Example:
-    USERNAME = Identity.from_body("username", shared=False)      (app code)
-    login_ip       = Policy(name="login_ip", key_by=IP,
-                           rules=[Rule(5, Window.MINUTE), Rule(20, Window.HOUR)],
-                           on_limit_exceeded=Lockout(900))
-    login_username = Policy(name="login_username", key_by=USERNAME,
-                           rules=[Rule(20, Window.HOUR)],
-                           on_limit_exceeded=Reject())
+    USERNAME = Identity.from_model("username", model=LoginRequest, shared=False)      (app code)
+    login_ip       = Policy(IP, MinuteRule(5), HourRule(20),
+                            on_limit_exceeded=Lockout(900))
+    login_username = Policy(USERNAME, HourRule(20),
+                            on_limit_exceeded=Reject())
     @rate_limit(login_ip, login_username)
 
 Validation at startup (decorator creation):
   Every policy on one endpoint must have a DIFFERENT identity, whatever its rules.
   Same identity twice -> error at startup.
-  How identities are compared:
-    Built-in   -> by its Enum member (IP); IP and IP.from_argument(...) are the SAME
-                  identity (same "ip" key segment) -> both on one endpoint = clash (18A)
-    Helper     -> by helper kind + its arguments (Decision 15 / 17)
-                  from_header("X-Api-Key") == from_header("X-Api-Key") -> clash
-                  from_header("X-Api-Key") vs from_cookie("session")   -> allowed
-    Custom     -> by the resolver function reference
-    Composite  -> by the set of its parts (order-independent, same as key sorting in 9D)
-                  IP|user == user|IP  -> clash
-                  IP vs IP|user       -> different identities, allowed
+  How identities are compared (Decision 40): by class and their sorted components,
+  where a component is compared by the SOURCE of its value.
+    IP vs IP.from_argument(...)     different sources (connection vs argument)
+                                    -> different identities, allowed (18A, revised)
+    from_header("X-Api-Key") twice  same source "header.x-api-key" -> SAME -> clash
+    from_header("X-Api-Key") vs from_cookie("session")      -> different, allowed
+    Custom                          by its name AND its resolver function:
+                                    Identity("id1", f) vs ("id2", f) -> different, allowed
+                                    Identity("t", f) vs ("t", g)  -> different, but the
+                                    same keys -> refused by the (kind, name) check (42)
+    Composite                       sorted tuple of components (order-independent)
+                                    IP|user == user|IP -> clash; IP vs IP|user -> allowed
+  One name = one definition across the limiter is the registry's check (Decision 9).
   Reason: one identity per policy per endpoint keeps every key unique:
     rl:{<endpoint_code>:<identity>:<hash>}:<window>    rule hashes
     rl:{<endpoint_code>:<identity>:<hash>}:lockout     lockout key
     rl:{<endpoint_code>:<identity>:<hash>}:strikes     strikes key
   -> no policy name needed in any key; key layout of 8A / 10 unchanged.
+  Kept by Decision 42: keys stay identity-based; since identities are compared by
+  source (40), PolicySet also refuses two identities with the same (kind, name) tuple,
+  which would otherwise write the same keys.
 
 Redis down (on_cache_failure across policies):
   One script call for all policies -> it works or fails as a whole.
@@ -1033,8 +1205,8 @@ Pros / Cons:
 
 DECIDED: B - strikes TTL = lock duration + reset_after.
   On each strike (in the script, Decision 11 flow):
-    strikes + 1 (capped at the max level)
-    duration = min(base x factor^(strike-1) x jitter_multiplier, max)
+    strikes + 1 (capped at the number of steps)
+    duration = durations[min(strike, #durations)]   (jitter applied in Python, Decision 29)
     SET lockout key, TTL = duration
     strikes TTL = duration + reset_after
   Unchanged:
@@ -1044,7 +1216,7 @@ DECIDED: B - strikes TTL = lock duration + reset_after.
     - Lockout / RandomLockout have no strikes -> not affected
   Validation (EscalatingLockout): reset_after > 0 (replaces reset_after > max)
 
-  Example (base=60, factor=2, max=480, reset_after=600):
+  Example (base=60, mode=ExponentialLockoutMode(2), max=480, reset_after=600):
     10:00  strike 1 -> lock 60s  (until 10:01)   strikes expire 10:11
     10:05  strike 2 -> lock 120s (until 10:07)   strikes expire 10:17
     10:20  strike  -> strikes already expired -> strike 1 again -> 60s
@@ -1099,16 +1271,21 @@ Pros / Cons:
                  + All-or-nothing also holds after the endpoint
 
 DECIDED: B - per decorator.
+  Shared limits: the Budget carries count / failure_statuses instead, so every endpoint
+  in one budget counts the same way (Decision 26).
   @rate_limit(policy_a, policy_b, count=CountMode.FAILURES, failure_statuses={401, 403})
   count:            ALL (default) | FAILURES
   failure_statuses: set of HTTP status codes that count as a failure
                     (used with count=FAILURES; default {401, 403})
-  Outcome of the endpoint:
-    - normal response         -> its status code
-    - HTTPException raised    -> its status_code (re-raised unchanged afterwards)
-    - 5xx / unexpected error  -> never a failure: server fault, not the client's
-                                 -> refunded (and the error re-raised)
-    - 422 never reaches the decorator (FastAPI rejects the body before), never counts
+  Outcome of the endpoint = the status of the FINAL response the client gets, read by
+  the outcome middleware (Decision 24); exception handlers, the route's status_code and
+  an injected Response are already applied:
+    - status in failure_statuses -> a failure
+    - 5xx / unhandled exception  -> never a failure: server fault, not the client's
+                                    -> refunded (the exception passes on unchanged)
+    - any other status           -> not a failure
+    - 422 never reaches the decorator (FastAPI rejects the body before), never counts:
+      nothing was written for it
 ```
 
 ### DECISION 13C: Reset on success
@@ -1149,8 +1326,10 @@ DECIDED: Best effort. Log a warning, keep the response unchanged.
   Worst case: one success stays counted -> the limit is slightly STRICTER, never
   weaker. on_cache_failure applies only to the before-step.
 
-After-phase flow (one atomic call, AFTER the endpoint):
-  outcome = status code of the response / exception (5xx counts as "not a failure")
+After-phase flow (one atomic call, run by the outcome middleware AFTER the response is
+sent, Decision 24):
+  outcome = status of the final response; an unhandled exception = 500
+            (5xx counts as "not a failure")
   1. count=ALL                                    -> keep the request (no refund)
      count=FAILURES and outcome in failure_statuses -> keep the request
      count=FAILURES and outcome not a failure       -> HDEL the request uuid from
@@ -1232,9 +1411,9 @@ DECIDED: B - identities carry a shared flag.
   it is not an IP.
 
   Example (app code, not the library):
-    USERNAME = Identity.from_body("username", shared=False)   (claimed=True by default, see 14)
-    login_ip       = Policy(name="login_ip",       key_by=IP,       ...)
-    login_username = Policy(name="login_username", key_by=USERNAME, ..., reset_on_success=True)
+    USERNAME = Identity.from_model("username", model=LoginRequest, shared=False)   (claimed=True by default, see 14)
+    login_ip       = Policy(IP,       ...)
+    login_username = Policy(USERNAME, ..., reset_on_success=True)
 ```
 
 ## DECISION 14: Which identities may carry a lockout?
@@ -1306,9 +1485,9 @@ DECIDED: B - identities carry a claimed flag.
     tenant (custom, default)     yes     yes      refused           refused
 
   Example (app code, not the library):
-    USERNAME = Identity.from_body("username", shared=False)          (claimed=True by default)
-    login_ip       = Policy(name="login_ip",       key_by=IP,       ..., on_limit_exceeded=Lockout(900))
-    login_username = Policy(name="login_username", key_by=USERNAME, ..., on_limit_exceeded=Reject(),
+    USERNAME = Identity.from_model("username", model=LoginRequest, shared=False)          (claimed=True by default)
+    login_ip       = Policy(IP,       ..., on_limit_exceeded=Lockout(900))
+    login_username = Policy(USERNAME, ..., on_limit_exceeded=Reject(),
                             reset_on_success=True)
     Lockout(...) on login_username -> error at startup (every part claimed)
 ```
@@ -1332,15 +1511,16 @@ DECIDED: B - generic helpers.
   Identity.from_header("X-Api-Key")        a request header                    False   True
   Identity.from_cookie("session")          a cookie                            False   True
   Identity.from_query("client_id")         a query parameter                   True    True
-  Identity.from_path("user_id")            a path parameter                    True    True
-  Identity.from_body("username")           a field of the validated request    False   True
-                                           model (ctx.endpoint_kwargs)
+  Identity.from_path("user_id")            the RAW path parameter (Decision 34) True    True
+  Identity.from_model("username",          a field of the validated request    False   True
+                      model=LoginRequest)  model, found by its exact type
+                                           (Decision 34; from_body was dropped)
   Identity.from_authorization("Bearer")    the token of Authorization: Bearer  False   True
   Identity.from_authorization("Basic")     the USERNAME part of                False   True
                                            Authorization: Basic
-  Identity.from_argument("x", attribute=)  an argument the endpoint already     False   True
-                                           received (e.g. from a dependency),
-                                           see Decision 17
+  Identity.from_argument("x")              a whole argument the endpoint        False   True
+                                           already received (e.g. from a
+                                           dependency), see Decisions 17, 35
 
   Every helper defaults to claimed=True: the library only reads the value, it never
   verifies it (anyone can send "Authorization: Bearer whatever" or
@@ -1351,6 +1531,10 @@ DECIDED: B - generic helpers.
 
   Missing value (header / cookie / field absent): handled like any missing identity
   part (Decision 9B).
+  Names are generated by the library from the helper and its input, never given by the
+  user (Decision 33): header.<lowercased name>, cookie.<name>, query.<name>,
+  path.<name>, model.<Model>.<field>, authorization.bearer|basic,
+  argument.<name>.
 
   Note on Bearer tokens: access tokens usually expire and get refreshed, so the
   token STRING changes; a limit keyed by the raw token resets with every refresh.
@@ -1422,15 +1606,17 @@ Pros / Cons:
 DECIDED: C.
   Built-in identities: IP only.
   New helper (Decision 15 table):
-    Identity.from_argument(name, attribute=None, shared=False, claimed=True)
-      reads ctx.endpoint_kwargs[name] (and .attribute of it, if given)
-  A per-user limit (app code):
-    CURRENT_USER = Identity.from_argument("current_user", attribute="id",
-                                          shared=False, claimed=False)
-    @rate_limit(Policy(name="export_user", key_by=CURRENT_USER,
-                       rules=[Rule(10, Window.HOUR)]))
+    Identity.from_argument(name, *, argument_type=None, shared=False, claimed=True)
+      argument_type (optional, Decision 34): the parameter's annotation must be exactly
+      that type, checked at startup
+      reads the WHOLE argument ctx.endpoint_kwargs[name] (no attribute: Decision 35)
+  A per-user limit (app code): the dependency returns the verified id itself
+    USER_ID = Identity.from_argument("user_id", shared=False, claimed=False)
+    @rate_limit(Policy(USER_ID, HourRule(10)))
     async def export(request: Request,
-                     current_user: Annotated[User, Depends(get_current_user)]): ...
+                     user_id: Annotated[int, Depends(get_current_user_id)]): ...
+  A value inside an object: the object is a pydantic model -> from_model (34);
+  any other object -> a custom identity (Decision 35).
 
   Why it works:
     - The decorator itself cannot use Depends: its arguments are evaluated at
@@ -1444,12 +1630,13 @@ DECIDED: C.
     - claimed=False is the developer's statement that the argument comes from
       verified authentication; the library trusts it, like any flag (14).
 
-  Startup checks (decorator creation, from the endpoint signature):
+  Startup checks (decorator creation, from the endpoint's ORIGINAL signature, never the
+  wrapper's, which may carry the hidden Request parameter of Decision 22):
     - from_argument names a parameter the endpoint does not have -> error
       (a typo or a renamed parameter cannot silently disable a limit)
     - found by NAME, not by type: explicit, and works when two arguments share a type
   Request time:
-    - argument is None / attribute missing -> handled as a missing value (9B: 401)
+    - argument is None -> handled as a missing value (9B: 401)
 
   API keys (app code):
     - if the app validates the key in a dependency: from_argument(<that argument>,
@@ -1496,6 +1683,9 @@ DECIDED: C - IP = request.client.host.
   Docs note: IP is proven (claimed=False) ONLY if the server's allowed proxy list
   contains just the real proxies; a too-wide list lets clients fake their IP.
   request.client missing (no address known) -> handled as a missing value (9B: 401).
+  The value must be a valid IPv4 / IPv6 address, else 500 (Decision 36). Test clients
+  that report a host name (e.g. Starlette's TestClient: "testclient") must be given a
+  real client address in tests.
 ```
 
 ## DECISION 18A: Can IP come from an endpoint argument?
@@ -1511,7 +1701,12 @@ Problem: an app may resolve the client IP itself (e.g. a dependency that knows i
 DECIDED: IP takes an optional source.
   IP                         -> request.client.host (Decision 18)
   IP.from_argument("x")      -> the endpoint argument "x" (e.g. the app's resolved IP)
-  Same identity, same key segment ("ip"), same flags in both forms.
+  Same name ("ip") and same flags in both forms, but DIFFERENT identities (revised,
+  Decision 40): identity equality follows the SOURCE of the value, and the two read
+  different sources (the connection vs an endpoint argument; behind a proxy they can
+  really differ). The source kind is part of the hashed value (Decision 33), so their
+  keys differ too. Switching an endpoint between IP and IP.from_argument starts fresh
+  counters and drops existing lockouts - intended, it is a configuration change.
 
 Fallback between the two sources: NONE (always the source that was chosen).
   "Not found" has two cases:
@@ -1528,7 +1723,12 @@ Fallback between the two sources: NONE (always the source that was chosen).
 
 Consequences:
   - Several policies on one endpoint (Decision 11): IP and IP.from_argument(...) are
-    the same identity -> both on one endpoint -> error at startup (same keys).
+    different identities with different keys -> both on one endpoint are allowed
+    (revised by Decision 40; first decided as "same identity -> error").
+  - Inside ONE composite they cannot be combined: both are named "ip", and a name may
+    appear once per identity (DuplicateComponentNameError, Decision 40).
+  - IP.from_argument requires the parameter to be annotated str (argument_type=str,
+    fixed), and the value must be a valid IP address, else 500 (Decision 36).
   - claimed=False stays: with from_argument, the app vouches that its resolver
     returns the real client IP (developer's responsibility, as for every flag).
 ```
@@ -1581,8 +1781,9 @@ DECIDED: C - tag + discovery, endpoint part = short hash of the URL template.
      leak memory). The tag is for matching only; it NEVER goes into a Redis key
      (a new tag is made on every start).
 
-  2. Discovery (startup): limiter.bind(app), called once after ALL routers are included.
-     For every route of the app, find the tag on route.endpoint, unwrapping in this order
+  2. Discovery (startup): limiter.bind(app), called once after ALL routers are included,
+     at module level, before the first request (it also installs the outcome
+     middleware, Decision 24). For every route of the app, find the tag on route.endpoint, unwrapping in this order
      (with a depth limit):
        - tag directly on the object   (plain function; a function decorated by another
                                        decorator that used functools.wraps, which copies
@@ -1638,47 +1839,9 @@ DECIDED: C - tag + discovery, endpoint part = short hash of the URL template.
   limiter = RateLimiter(redis=<async Redis client>, prefix="rl",
                         default_policy=<Policy used by @rate_limit()>)
   The limiter's defaults (prefix, default policy) are part of initialisation.
+  default_policy is optional (Decision 27).
   Created at import time, so routers can use @limiter.rate_limit(...) (Decision 21).
   Then, once all routers are included: limiter.bind(app) (Decision 19).
-```
-
-## DECISION 21: Where do the decorators live?
-
-```text
-Problem: the decorator records each endpoint in "the limiter's registry" (Decision 19),
-  and @rate_limit() needs the default policy (Decision 20A). The decorator must reach
-  ONE limiter, at import time.
-
-Options:
-  A) Methods of the limiter  - @limiter.rate_limit(...), @limiter.shared_rate_limit(...)
-  B) Module-level functions  - from fastapi_heimdall import rate_limit; a global registry
-  C) Hybrid                  - limiter created at import WITHOUT Redis; Redis attached
-                               later, e.g. limiter.init(redis) in lifespan
-
-Pros / Cons:
-  Methods (A)      + Registry, budget names, default policy live on one instance
-                   + No global state; two limiters in one process stay separate
-                   + Same pattern as established libraries (slowapi: @limiter.limit)
-                   - Routers import the app's limiter object
-                     (cheap: the async Redis client connects only on its first command)
-  Module-level (B) + Routers do not depend on the app's limiter object
-                   - Hidden global registry; two limiters in one process are ambiguous
-                   - Default policy known only at bind
-  Hybrid (C)       + Redis client created where the app manages its lifecycle
-                   - A third "not initialised" state to check at request time
-
-DECIDED: A - methods of the limiter.
-  limiter = RateLimiter(redis=..., prefix="rl", default_policy=...)     (app code)
-  @router.post("/login")
-  @limiter.rate_limit(login_ip, login_username)
-  async def login(...): ...
-
-  @router.post("/forgot-password")
-  @limiter.shared_rate_limit(auth)
-  async def forgot_password(...): ...
-
-  limiter.bind(app)                         (after all routers are included)
-  Elsewhere in this document "@rate_limit" is short for @limiter.rate_limit.
 ```
 
 ### 20B: What does a rejected request look like?
@@ -1698,6 +1861,8 @@ DECIDED: A - methods of the limiter.
     report_retry_after (10A) and the several-policies rule (Decision 11: the longest
     reported lockout). A plain Reject reports neither.
   error_description never reveals which policy, identity or limit was hit.
+  This is the DEFAULT response: the wrapper raises RateLimited(retry_after) and the
+  default handler builds it; an app handler for RateLimited replaces it (Decision 25).
 ```
 
 ### 20C: What if Redis no longer knows the script (NOSCRIPT)?
@@ -1739,7 +1904,1682 @@ DECIDED: B - limiter.flush().
 ### 20E: v1 scope
 
 ```text
-  Built in v1:   Reject, Lockout, RandomLockout.
-  Built later:   EscalatingLockout (fully designed in 10B and 12; the script flow of
-                 Decision 11 already has its branch, so adding it changes no other part).
+  Built in v1:   Reject, Lockout, RandomLockout, EscalatingLockout.
+  REVISED: EscalatingLockout was first planned for later; moved into v1 because it is
+  fully designed (10B, 12, 29) and small to add (Decision 30).
+```
+
+## DECISION 21: Where do the decorators live?
+
+```text
+Problem: the decorator records each endpoint in "the limiter's registry" (Decision 19),
+  and @rate_limit() needs the default policy (Decision 20A). The decorator must reach
+  ONE limiter, at import time.
+
+Options:
+  A) Methods of the limiter  - @limiter.rate_limit(...), @limiter.shared_rate_limit(...)
+  B) Module-level functions  - from fastapi_heimdall import rate_limit; a global registry
+  C) Hybrid                  - limiter created at import WITHOUT Redis; Redis attached
+                               later, e.g. limiter.init(redis) in lifespan
+
+Pros / Cons:
+  Methods (A)      + Registry, budget names, default policy live on one instance
+                   + No global state; two limiters in one process stay separate
+                   + Same pattern as established libraries (slowapi: @limiter.limit)
+                   - Routers import the app's limiter object
+                     (cheap: the async Redis client connects only on its first command)
+  Module-level (B) + Routers do not depend on the app's limiter object
+                   - Hidden global registry; two limiters in one process are ambiguous
+                   - Default policy known only at bind
+  Hybrid (C)       + Redis client created where the app manages its lifecycle
+                   - A third "not initialised" state to check at request time
+
+DECIDED: A - methods of the limiter.
+  limiter = RateLimiter(redis=..., prefix="rl", default_policy=...)     (app code)
+  @router.post("/login")
+  @limiter.rate_limit(login_ip, login_username)
+  async def login(...): ...
+
+  @router.post("/forgot-password")
+  @limiter.shared_rate_limit(auth)
+  async def forgot_password(...): ...
+
+  limiter.bind(app)                         (after all routers are included)
+  Elsewhere in this document "@rate_limit" is short for @limiter.rate_limit.
+```
+
+## DECISION 22: How does the wrapper get the Request?
+
+```text
+Problem: the framework passes the wrapper ONLY the parameters the endpoint declares.
+  IP, header, cookie and Authorization identities need the Request, but many endpoints
+  do not declare one.
+
+Options:
+  A) Hidden parameter       - at decoration time, if the endpoint has no parameter
+                              annotated Request, add one to the wrapper's __signature__;
+                              the framework fills it; the wrapper removes it before
+                              calling the endpoint
+  B) Endpoint must declare  - a limited endpoint without request: Request -> startup
+                              error (slowapi's approach)
+  C) Middleware + context   - a middleware stores the request in a context variable
+
+Pros / Cons:
+  Hidden (A)      + Zero boilerplate; endpoints look the same with or without the limiter
+                  + Relies on the framework reading __signature__ (stable; its own
+                    dependency system depends on it)
+                  - Startup checks must use the ORIGINAL signature, not the wrapper's
+  Declare (B)     + Simple, explicit, no signature changes
+                  - A parameter the endpoint may never use; linters flag it
+                  - Adding the limiter changes the endpoint's code
+  Middleware (C)  - Brings back the middleware Decision 4 avoided; one more setup step
+                    to forget
+
+DECIDED: A - hidden parameter.
+  At decoration time:
+    endpoint has a parameter annotated Request (any name) -> reuse it, pass it through
+    none                                                  -> add a hidden keyword-only
+                                                             Request parameter to the
+                                                             wrapper's signature; removed
+                                                             from kwargs before the call
+  The hidden parameter's name cannot clash with the endpoint's own parameter names.
+  ctx.endpoint_kwargs (9A) holds only the endpoint's own arguments.
+  Startup checks (e.g. from_argument, Decision 17) read the ORIGINAL signature.
+  (Decision 23 also added a hidden Response parameter this way; superseded by
+  Decision 24, so only the hidden Request remains.)
+```
+
+## DECISION 23: How does the wrapper find out the endpoint's status code?
+
+```text
+SUPERSEDED by Decision 24 (the final status is read by a middleware instead).
+Kept as history.
+
+Problem: with count=FAILURES (Decision 13) the after-phase needs the real status code.
+  The wrapper sees it only in some cases:
+    endpoint returns a Response              -> its .status_code              (seen)
+    endpoint raises HTTPException            -> its .status_code              (seen)
+    endpoint returns a dict / model          -> the route's status_code=201 is
+                                                applied LATER by the framework (not seen)
+    endpoint sets response.status_code = 401 -> the wrapper only gets the dict (not seen)
+                on an injected Response
+  The last case is a hole: the 401 is judged a success and refunded -> guessing never
+  counts.
+
+Options:
+  A) Full detection        - hidden Response parameter (mechanism of Decision 22) +
+                             the matched route's status_code
+  B) Response / exception  - a plain return is always a success
+     only
+  C) Restrict + document   - with count=FAILURES a failure must be raised as
+                             HTTPException or returned as a Response
+
+Pros / Cons:
+  Full detection (A)  + Correct in every case above; the same order the framework uses
+                        to build the response
+                      + The framework gives every Response parameter of one request the
+                        SAME object, so the wrapper sees what the endpoint sets
+                      - One more hidden parameter
+  Response only (B)   - Keeps the hole: a wrong outcome WEAKENS the limit (13D: the
+                        after-phase may make it stricter, never weaker)
+  Restrict (C)        - Not enforceable: a developer setting response.status_code
+                        silently opens the hole
+
+DECIDED: A - full detection.
+  Order (first match wins):
+    1. endpoint returned a Response            -> its status_code
+    2. endpoint raised HTTPException           -> its status_code
+    3. status_code set on the injected Response -> that value
+    4. the matched route's status_code         -> that value (route read from the request
+                                                  at request time, so routes added after
+                                                  bind and one function on several routes
+                                                  are handled)
+    5. otherwise                               -> 200
+  Hidden Response parameter: added only if the endpoint has no Response parameter of
+  its own (otherwise reused), exactly like the hidden Request (Decision 22).
+  Any other exception: unchanged from 13B (treated as 5xx -> refund); see the open
+  question on exceptions mapped to 4xx by the app's exception handlers.
+```
+
+## DECISION 24: Exceptions the app turns into a 4xx; reading the FINAL status
+
+```text
+Problem: the app raises e.g. InvalidCredentials and its own exception handler turns it
+  into a 401. The wrapper only sees an exception that is not an HTTPException ->
+  under 13B "unexpected error -> 5xx -> refund" -> failed guesses never count.
+  Only the handler knows the real status, and it runs AFTER the wrapper:
+    ServerErrorMiddleware        turns unhandled exceptions into a 500
+      user middlewares
+        ExceptionMiddleware      the app's exception handlers run here
+          router -> route -> wrapper -> endpoint
+
+Options:
+  A) Look up the app's handlers  - exception has a handler (by class, MRO; not
+                                   Exception itself) -> keep; no handler -> refund
+  B) failure_exceptions          - per decorator, the exception classes that count
+  C) Keep every exception        - any non-HTTPException exception counts
+  D) Run the handler in the      - read the status from its response
+     wrapper
+  E) Outcome middleware          - a library middleware OUTSIDE the exception handlers
+                                   reads the status of the FINAL response and runs the
+                                   after-phase
+
+Pros / Cons:
+  Handlers (A)     + No configuration
+                   - Guesses: a handled 404 / 409 would also count
+                   - Behaviour depends on app configuration not visible at the decorator
+  Declare (B)      + Precise, explicit
+                   - Forgetting an exception silently reopens the hole
+  Keep all (C)     - An outage (e.g. database down) fills budgets; with an IP lockout it
+                     can lock out everyone behind one office IP
+  Run handler (D)  - The handler runs twice (side effects such as logging repeated)
+  Middleware (E)   + Exact in EVERY case: exception handlers, route status_code, injected
+                     Response, returned Response, HTTPException; no guessing, no config
+                   + Replaces Decision 23 (no hidden Response parameter)
+                   + Limits nothing: only acts on requests a decorated endpoint marked
+                     (Decision 4 still holds)
+                   - bind must run before the first request (see below)
+                   - A middleware added AFTER bind would sit outside it (checked, below)
+                   - Before- and after-phase live in two components
+
+DECIDED: E - outcome middleware.
+
+  Installed by limiter.bind(app) (app.add_middleware), never by the app itself.
+  Starlette puts the newest middleware outermost:
+    ServerErrorMiddleware        (Starlette's own; cannot be outside it - fine, see below)
+      OutcomeMiddleware          <- the library's: the last one before the client
+        app middlewares added before bind
+          ExceptionMiddleware
+            router -> route -> wrapper -> endpoint
+  Pure ASGI middleware (not BaseHTTPMiddleware).
+
+  Hand-over between wrapper and middleware (the ASGI scope):
+    The server creates ONE scope dict per request; every layer receives that same dict;
+    the wrapper reaches it through request.scope (hidden Request, Decision 22).
+    1. Middleware, on the way in: creates an empty record, puts it in
+       scope["fastapi_heimdall"], keeps its own reference to it.
+    2. Wrapper, after an ALLOWED before-step: fills the record:
+         request id (secrets.token_urlsafe(16), Decisions 5C / 32)
+         the exact rule hash keys written (all policies)
+         count, failure_statuses
+         the keys to reset for each policy with reset_on_success (rule hashes + strikes)
+    3. Middleware, on the way out: reads its OWN reference (correct even if a layer
+       in between shallow-copies the scope: the copy holds the same record object).
+       Empty record -> not a limited request (or rejected with 429) -> nothing to do.
+  The middleware never rebuilds keys from the URL: identity values belong to the
+  request; using the recorded keys keeps the after-phase on exactly what the
+  before-step wrote (all-or-nothing, Decision 7).
+
+  Reading the status:
+    The middleware wraps send; the status of the http.response.start message is the
+    status the client gets.
+    An exception passing through before any response started -> status 500 (exactly
+    what ServerErrorMiddleware sends) -> refund; the exception is re-raised unchanged.
+
+  When the after-phase runs: after the inner app has finished (response sent), so it
+  adds no latency to the response. Best effort, as in 13D.
+
+  Startup checks:
+    bind after the middleware stack was built (first ASGI call, lifespan included)
+      -> Starlette refuses add_middleware -> clear error: call bind at module level
+         after all include_router calls, not inside lifespan
+    On its first call, the middleware checks it is still the outermost user middleware
+    (app.user_middleware[0]); a middleware added after bind -> error.
+```
+
+## DECISION 25: How are the 429 and the 401 produced?
+
+```text
+Problem: Decision 20B fixes one body shape, but apps have their own error shapes.
+  The 401 for a missing identity (9B) needs the same answer.
+
+Options:
+  A) Wrapper returns the response  - JSONResponse(429) built by the wrapper
+  B) Library exceptions + default  - wrapper raises RateLimited(retry_after) /
+     handlers                        MissingIdentity; bind installs default handlers
+                                     unless the app registered its own
+  C) Response factory in config    - RateLimiter(..., on_rejected=fn(retry_after))
+
+Pros / Cons:
+  Return (A)      + Simplest; header + body field always together
+                  - Body shape cannot be changed
+  Exceptions (B)  + The framework's standard way to customise errors
+                    (app.add_exception_handler)
+                  + One mechanism for both 429 and 401
+                  + Default handlers keep 20B's behaviour out of the box
+                  - A custom handler may leave out Retry-After: 20B's "together" rule
+                    becomes the app's responsibility (docs note)
+  Factory (C)     - A library-specific hook where the framework already has one;
+                    a second hook for the 401
+
+DECIDED: B - library exceptions + default handlers.
+  RateLimited(retry_after: int | None)   retry_after None = not reported (10A, 11)
+  MissingIdentity                        missing identity value (9B)
+  bind(app): for each of the two classes, installs the default handler ONLY if the
+  app has no handler registered for that exact class. Order does not matter: an app
+  handler registered after bind replaces the default (handlers are kept per class).
+  Default handlers:
+    RateLimited     -> 429, 20B body, Retry-After header + retry_after field when
+                       retry_after is not None
+    MissingIdentity -> 401, same body shape (error / error_description)
+  A rejected request wrote nothing, so the outcome middleware's record stays empty
+  (Decision 24).
+```
+
+## DECISION 26: How does a shared limit (Budget) decide what counts?
+
+```text
+Problem: @limiter.rate_limit takes count= and failure_statuses= (13B);
+  @limiter.shared_rate_limit(budget) had no answer.
+  Example: an "auth" budget shared by /login and /forgot-password.
+
+Options:
+  A) On the decorator  - @limiter.shared_rate_limit(auth, count=..., failure_statuses=...)
+  B) On the Budget     - Budget(..., count=..., failure_statuses=...)
+  C) Not supported     - budgets always count everything
+
+Pros / Cons:
+  Decorator (A)  + Flexible; same shape as rate_limit
+                 - Endpoints of one budget may count differently (/login failures only,
+                   /forgot-password everything) -> the shared count means different
+                   things per door; what 6A rejected
+  Budget (B)     + Every endpoint of the budget counts the same way: a budget means
+                   exactly one thing (6A)
+                 + Decorator stays @limiter.shared_rate_limit(budget)
+                 - Two endpoints needing different counting need two budgets (correct:
+                   they count different things)
+  None (C)       - A shared login budget cannot count only failures, the main case of 13
+
+DECIDED: B - on the Budget.
+  Budget(name, *policies, count=CountMode.ALL, failure_statuses={401, 403})
+  (Decision 39: a budget holds a set of policies.)
+  count / failure_statuses apply to ALL policies of the budget, as they apply to all
+  policies of an @rate_limit decorator (13B). Same meaning as 13B; each policy keeps its
+  own validation (13E reset_on_success vs shared, 14 lockouts vs claimed).
+  failure_statuses: 4xx codes only; must not be empty when count is FAILURES (39).
+  @limiter.shared_rate_limit(budget) takes no counting arguments.
+  exempt is NOT a counting argument: it lives on the decorator, also for budgets
+  (Decision 47) - exempt requests are never written, so the counters keep one meaning.
+```
+
+## DECISION 27: @limiter.rate_limit() when no default policy is set
+
+```text
+Options:
+  A) default_policy required   - RateLimiter(..., default_policy) never None
+  B) default_policy optional   - @limiter.rate_limit() without one -> error when the
+                                 decorator is applied
+  C) Built-in library default  - e.g. IP, 60/min, Reject, FAIL_OPEN
+
+Pros / Cons:
+  Required (A)  + @limiter.rate_limit() always works
+                - Apps that never use it must invent a policy
+  Optional (B)  + Required only when used
+                + Fails at import: the decorator is a method of the limiter
+                  (Decision 21), so it knows at once; no need to wait for bind
+  Built-in (C)  + Zero setup
+                - Magic numbers inside the library; the app may not notice which limit
+                  it got; every other choice in this design is explicit
+
+DECIDED: B - optional, error at import when missing.
+  RateLimiter(redis, prefix="rl", default_policy=None)
+  @limiter.rate_limit() with default_policy None -> error naming the endpoint function.
+```
+
+## DECISION 28: Who turns on_limit_exceeded into script arguments?
+
+```text
+Problem: the script needs each policy's on_limit_exceeded as plain arguments.
+  Idea raised: the lockout object should compute the next duration from the current
+  strike. But strikes live in Redis: reading them in Python first, then sending the
+  duration, is read-then-decide -> two parallel requests both read strike 2 and one
+  escalation is lost (the race Decision 8 prevents). Strike-based maths must stay in
+  the script.
+
+Options:
+  A) Caller builds arguments   - the decorator uses isinstance checks per class
+  B) Each action builds its own - action.script_args(); the script has generic
+     arguments                    branches
+  C) Python mirrors the strike  - duration_for(strike) in Python as well as Lua
+     formula
+  D) Python sends an expression - a Lua expression string evaluated by the script
+     string
+
+Pros / Cons:
+  Caller (A)       - isinstance chain in the decorator; every new action edits it
+  Own args (B)     + The decorator just calls action.script_args()
+                   + Python-computable durations all use ONE script branch (lock):
+                     a new type of that kind is Python only, no Lua change
+                   - Actions know the script's argument format (one internal format)
+  Mirror (C)       - The same formula in two languages; can drift; only Lua is used
+  Expression (D)   - Code injection by design (the script runs whatever it receives);
+                     code loading inside Redis scripts is restricted
+                   - Compiled on every call while Redis is blocked
+                   - Logic split between Python strings and the script
+
+DECIDED: B - each action builds its own script arguments.
+  Script branches (generic, not one per class):
+    reject                                  Reject
+    lockout(duration, report)               Lockout, RandomLockout, and any future
+                                            type whose duration Python can compute
+    escalate(durations, reset_after,        EscalatingLockout (strikes live in Redis,
+             report)                        so this logic must be in the script)
+  Python computes every random number (RandomLockout duration, the jitter applied to
+  the escalation steps) inside script_args(), per call (script stays deterministic,
+  Decision 8). Every lockout sends a durations list (Decision 30A).
+  A new lockout type needs a Lua change ONLY if it reads or changes Redis state.
+  Exact argument layout: fixed together with the script (build step 6).
+```
+
+## DECISION 29: How is the escalation shape chosen?
+
+```text
+Amends Decision 10B (steps definition), 12 (formula in the script).
+
+Problem: the formula base x factor^(strike-1) only grows exponentially. A steady
+  increase (60, 90, 120, 150) cannot be expressed; factor=1 gives a constant.
+
+Options:
+  A) Exponential only        - keep the formula
+  B) Extra step parameter    - base x factor^(strike-1) + step x (strike-1)
+  C) growth="linear" | ...   - mode string; factor or step used depending on it
+  D) Explicit list of steps  - steps[min(strike, #steps)]; helpers build common shapes
+  E) Mode objects building   - EscalatingLockout(base, mode=LinearLockoutMode(30) | ExponentialLockoutMode(2),
+     the list                  max, ...); the mode turns base / max into the steps list
+
+Pros / Cons:
+  Exponential only (A) - No steady increase possible
+  Step param (B)       - Mixed formula, hard to read when both are set
+  Mode string (C)      - Parameters that apply only in one mode; confusing
+  List (D)             + Any shape; simplest Lua; cap = last step
+                       - Hand-written lists are tedious; tiny step / large max -> huge list
+  Mode objects (E)     + Readable: says linear or exponential, no hand-written list
+                       + Each mode carries ONLY its own parameter
+                       + Lua sees only the list: a new shape is a new Python mode class,
+                         no Lua change
+                       + Validation lives with each mode
+
+Mode parameter vs subclasses (LinearEscalatingLockout, ...):
+  Mode parameter  + One lockout class; shared parameters and validation written once
+                  + Modes are tiny, testable alone
+                  + Scales: a second kind of variation is another parameter, not N x M
+                    classes
+                  - One more object to build; nested call
+  Subclasses      + Flat call; class name tells the shape
+                  - Dataclass field order trap (required field after defaulted ones
+                    -> needs kw_only)
+                  - Classes multiply with each new shape / variation
+
+DECIDED: E, as a mode parameter.
+  EscalatingLockout(base, mode, max, reset_after, max_jitter=0.0, report_retry_after=True)
+  Modes (classes LinearLockoutMode / ExponentialLockoutMode; step must be an int,
+  factor may be a float > 1):
+    LinearLockoutMode(step)         -> base, base+step, base+2 x step, ... last one = max
+    ExponentialLockoutMode(factor)  -> base, base x factor, base x factor^2, ... last one = max
+  Steps are whole seconds, computed ONCE when the lockout is created; the last step is
+  clamped to max. Per call, Python applies the jitter and the script receives the
+  resulting durations list (see REFINED below):
+    strike   = min(strikes + 1, #durations)   (stays at the cap, 10B)
+    duration = durations[strike]
+  Validation (at creation):
+    base > 0, base <= max, reset_after > 0, max_jitter between 0 and 0.5 (Decision 30)
+    Linear: step > 0 (int)      Exponential: factor > 1
+    at most 20 steps -> otherwise error ("use a larger step / factor or a lower max")
+    (20 is enough: ExponentialLockoutMode(2) from 1 s reaches 1 day in 18 steps)
+  Examples:
+    EscalatingLockout(base=60, mode=LinearLockoutMode(30), max=150, reset_after=3600)
+      -> 60, 90, 120, 150, 150, ...
+    EscalatingLockout(base=60, mode=ExponentialLockoutMode(2), max=480, max_jitter=0.1, reset_after=3600)
+      -> about 60, 120, 240, 480, 480, ... each +-10%, never above 480
+  Not covered: irregular hand-picked sequences (e.g. 1 min, 5 min, 1 hour); can be
+  added later as another mode, without a Lua change.
+  Built in v1 with EscalatingLockout (20E, revised).
+  REFINED (after a proposal to cache strikes in the Python object was rejected: one
+  object serves every identity, each worker process would hold its own stale copy,
+  strike expiry happens silently in Redis, parallel requests race): Python also
+  applies the fresh jitter multiplier to every step before sending, so the escalate
+  branch does no maths; it is the lockout branch plus the strike counter:
+    Python, once:      steps[i] = min(round(<mode formula>), max), i = 1..n, n <= 20
+    Python, per call:  m = uniform(1 - max_jitter, 1 + max_jitter)
+                       sent[i] = max(1, min(round(steps[i] x m), max))
+    Lua:               strike = min(strikes + 1, n); duration = sent[strike]
+                       SET lockout EX duration; strikes TTL = duration + reset_after
+```
+
+## DECISION 30: Script argument format, jitter range, EscalatingLockout in v1
+
+```text
+30A - How are the actions passed to the script?
+  Redis passes script arguments as a flat list of strings; a dict cannot be passed.
+  Options:
+    A) Flat positional list   - ["lockout", "900", "1", ...], read by position
+    B) One JSON per policy    - ARGV = [json_policy_1, json_policy_2, ...];
+                                Lua: cjson.decode(ARGV[i])
+  Pros / Cons:
+    Flat list (A)  + Slightly faster
+                   - Fragile: one missing value shifts every later argument
+    JSON (B)       + Named fields, readable, hard to get out of order
+                   + Policies independent; ARGV order = order of their KEYS
+                   - One small cjson.decode per policy per call (built into Redis Lua)
+  DECIDED: B. action.script_json() builds the action's part; branch names:
+    "reject"    Reject
+    "lockout"   Lockout, RandomLockout (both: lock for <duration>, Decision 28)
+    "escalate"  EscalatingLockout
+  Every lockout sends report_retry_after and a durations list, so the script sees ONE
+  shape for all lockouts:
+    Lockout         {"lockout_name": "lockout",  "report_retry": .., "durations": [900]}
+    RandomLockout   {"lockout_name": "lockout",  "report_retry": .., "durations": [<random>]}
+    EscalatingLock. {"lockout_name": "escalate", "report_retry": .., "durations": [<jittered
+                     steps>], "reset_after": ..}
+    Reject          {"lockout_name": "reject"}
+  lockout: lock for durations[1]; escalate: strike from Redis picks the entry.
+
+30B - How large may jitter be?
+  Jitter is small NOISE on a lock, not a second range: at 1.0 the multiplier spans
+  0..2, so a lock could shrink to 0 seconds and the protection would vanish.
+  DECIDED: parameter max_jitter, 0 <= max_jitter <= 0.5 (multiplier 0.5 .. 1.5),
+  multiplier = uniform(1 - max_jitter, 1 + max_jitter), fresh per call.
+  Replaces "jitter between 0 and 1" in 10B / 29.
+
+30C - Is EscalatingLockout in v1?
+  DECIDED: yes. It is fully designed (10B, 12, 29), and the script flow of Decision 11
+  already has its branch; adding it is small. Replaces the "built later" in 20E.
+```
+
+## DECISION 31: Does the identity context know the policy?
+
+```text
+Problem: IdentityContext (9A) carried policy_name, "which policy / budget is asking".
+  An identity only answers "whose counter is this?"; one identity object serves many
+  policies. policy_name lets a resolver return different values per policy.
+
+Options:
+  A) Keep policy_name  - resolvers can log which policy asked
+  B) Drop policy_name  - the context is fully policy-agnostic
+
+Pros / Cons:
+  Keep (A)  + Custom resolvers can mention the policy in their own logs
+            - Context rebuilt or copied per policy
+            - A resolver may behave differently per policy: surprising
+  Drop (B)  + Matches what an identity is: independent of the policy
+            + Built once per request, shared by every policy of the endpoint
+            + Nothing lost for debugging: the library's own errors (MissingIdentity,
+              IdentityResolverError) are reported by the decorator, which knows the
+              policy
+            - Custom resolvers cannot see the policy name (no known need)
+
+DECIDED: B - drop policy_name.
+  IdentityContext: request, route_path, method, client_ip, path_params, headers,
+                   endpoint_kwargs.
+  Built from: the Request (method, client_ip, path_params, headers: derived in
+              __post_init__, not passed in), the wrapper's kwargs (endpoint_kwargs,
+              without the hidden Request) and route_path, which the wrapper ALWAYS
+              passes from the bind mapping (Decision 19): the same template that
+              gives the endpoint code of the keys, never read again from the request.
+  IdentityContext(request, endpoint_kwargs, route_path); the derived fields are
+  field(init=False), so they can never disagree with the request.
+```
+
+## DECISION 32: What does the request id look like?
+
+```text
+Problem: every allowed request gets one id (5C), written as a field into every rule
+  hash of every policy of the endpoint (up to 3 per policy), and removed again on a
+  refund (13). The id needs to be unique only INSIDE ONE bucket while its entries live
+  (at most one window, 1 day). A bucket never holds more entries than its rule's limit
+  (Decision 7).
+  A collision (two live requests with the same id in one bucket):
+    - HSET overwrites the first entry -> undercount (limit slightly weaker)
+    - a refund could remove the other request's entry
+  So collisions must be practically impossible, at the smallest memory cost.
+
+How the numbers are calculated:
+  random bits  b = random bytes x 8 (uuid: 128 minus fixed version / variant bits;
+                   uuid7: minus the 48-bit timestamp as well)
+  characters     = b / bits per character, rounded up
+                   hex: 4 bits per char; base64url: 6 bits per char (3 bytes -> 4 chars,
+                   padding dropped)
+  bytes stored   = characters (ASCII, 1 byte each), plus Redis's own per-entry overhead,
+                   which is the same for every option
+  collision      p ~ n^2 / 2^(b+1)   (birthday bound, n = live entries in ONE bucket)
+                 collisions become likely only near n = 2^(b/2)
+
+Options (p for n entries in one bucket; memory = id bytes only, for 100,000 entries):
+  id                   bits  chars=bytes  p(10^3)    p(10^5)    p(10^7)    likely near  100k entries
+  uuid4().hex           122      32       9.4e-32    9.4e-28    9.4e-24    2.3e18       3.2 MB
+  uuid7().hex (*)        74      32       2.6e-17    2.6e-13    2.6e-09    1.4e11       3.2 MB
+  token_hex(8)           64      16       2.7e-14    2.7e-10    2.7e-06    4.3e9        1.6 MB
+  token_urlsafe(8)       64      11       2.7e-14    2.7e-10    2.7e-06    4.3e9        1.1 MB
+  token_hex(16)         128      32       1.5e-33    1.5e-29    1.5e-25    1.8e19       3.2 MB
+  token_urlsafe(16)     128      22       1.5e-33    1.5e-29    1.5e-25    1.8e19       2.2 MB
+  token_urlsafe(6)       48       8       1.8e-09    1.8e-05    1.8e-01    1.7e7        0.8 MB
+  (*) uuid7 worst case: all ids in the same millisecond (only its 74 random bits differ)
+
+Pros / Cons:
+  uuid4 / uuid7 hex     - 32 bytes; hex wastes half of every byte (4 of 8 bits used)
+                        + uuid7 shows the creation time (Redis's HTTL gives it anyway)
+  token_hex(n)          - same randomness as token_urlsafe(n), ~45% more bytes
+  token_urlsafe(8)      + smallest safe option (11 bytes)
+                        - 64 bits: safe for every realistic limit, smaller margin
+  token_urlsafe(16)     + 128 bits: collisions impossible for any limit (2^64 entries in
+                          one bucket before they become likely)
+                        + base64url: 6 of 8 bits used per byte; 22 bytes, 31% fewer than
+                          a uuid hex string with MORE randomness (128 vs 122 bits)
+                        - 11 bytes more per entry than token_urlsafe(8)
+  token_urlsafe(6)      - 48 bits: ~1 in 55,000 chance at 100,000 entries; too small
+
+DECIDED: secrets.token_urlsafe(16).
+  128 random bits, 22 characters = 22 bytes per entry, secure random source.
+  Fewer characters than any hex form, and full 128-bit randomness: no realistic limit
+  comes anywhere near a collision.
+  Fixed by the library, not configurable: users gain nothing noticeable and could pick
+  an unsafe length.
+```
+
+## DECISION 33: How are identities built inside?
+
+```text
+Problem: Decisions 9-18A say WHAT identities are; building them raised questions about
+  their internal structure, the hashed format, how they are compared and named.
+```
+
+### 33A: One public type, internal components
+
+```text
+Options:
+  A) Components public, pipeable; | of components builds an Identity
+  B) Only Identity public and pipeable; components internal
+
+Pros / Cons:
+  A  - two public types; | needs four combinations; Policy must accept both
+  B  + one concept for users (Identity, |); Policy accepts exactly one type
+     + a single identity and a composite behave the same (one or more components)
+
+DECIDED: B.
+  Identity = sorted tuple of internal components (by kind, then name; Decision 40).
+  Public ways to make one: IP, IP.from_argument(x), Identity.from_*(...),
+  Identity(name, resolver, *, shared=True, claimed=True) (flags keyword-only).
+  Composites only with |, which always returns a plain Identity and refuses: more than
+  MAX_COMPONENTS components, a component name used twice, a component used twice
+  (Decision 40). Helpers called through IP still return a plain Identity.
+```
+
+### 33B: Component kinds
+
+```text
+Problem: components differ in where the value comes from, and in what a missing value
+  means: library-written resolvers -> 401 (client did not send it), app-written
+  resolvers -> 500 (bug in the app).
+
+Options:
+  A) One class with a kind field and if/else
+  B) Two classes: inbuilt / custom, optional argument field
+  C) Three classes by source: request_based / argument_based / custom
+
+Pros / Cons:
+  A  - behaviour switched by if/else; easy to swap branches by mistake
+  B  - "argument" optional: some inbuilt components have it, some do not
+  C  + each class has a strict rule: argument_based ALWAYS has an argument (required,
+       a valid Python parameter name); model_based ALWAYS has a source_model
+       (Decision 34); the others have neither
+     + the startup check (17, 18A) covers exactly the argument_based components
+
+DECIDED: C.
+  request_based    IP, from_header, from_cookie, from_query, from_path,
+                   from_authorization                       missing value -> 401
+  argument_based   IP.from_argument, from_argument          missing value -> 401
+  model_based      from_model (Decision 34)                 missing value -> 401
+  argument_based and model_based share an abstract parent (an "endpoint argument"
+  component) that carries the startup check (17, 18A, 34).
+  custom           Identity(name, resolver)                 missing value -> 500
+  kind is a class constant (not passed in); the 401 default lives in the base class,
+  custom overrides it.
+  from_path stays request_based (raw value); from_model is model_based (Decision 34).
+```
+
+### 33C: What is hashed, and is the kind part of it?
+
+```text
+Format of one component: kind[name]value     e.g. request_based[ip]1.2.3.4
+Composite: components sorted by kind then name (Decision 40), joined by ":"
+  e.g. request_based[ip]1.2.3.4:model_based[model.LoginRequest.username]alice
+  Unambiguous enough: within a component the prefix kind[name] is fixed; across
+  components a crafted value could only mimic parts the attacker could send anyway,
+  because proven parts sit at fixed positions the attacker cannot change.
+
+Kind in the hash?
+  Keep  + a change of source (IP -> IP.from_argument) is a config change: fresh keys
+        + second line of defence: two limiters / apps sharing one Redis and prefix,
+          one with custom "header.x-api-key", one with from_header("X-Api-Key"),
+          never share counters
+        - switching the source resets counters and drops lockouts
+  Drop  + same IP value keeps its keys whatever the source
+        - loses both protections above
+DECIDED: keep. The kind is the SOURCE context of the value; it is hashed, so it is not
+  readable in Redis (the readable part stays the identity name, 9D).
+```
+
+### 33D: How are identities compared, and named?
+
+```text
+Comparison:
+  Options: by definition (helper kind + arguments, resolver reference) / by name
+  DECIDED first: by sorted component NAMES.
+  REVISED by Decision 40: identities are compared by class and components; components
+    by the SOURCE of their value (library components by their generated name, which
+    encodes the source; custom components by their name and resolver, revised in 40A).
+    Inside one composite, names are still checked as well (a name may appear once).
+    One name = one definition across the limiter is checked by the registry (Decision 9).
+  Rejected: an index (even of sorted identities) instead of names - adding or removing
+    one identity shifts the indexes of others, and old keys in Redis then belong to the
+    wrong identity; rolling deploys number differently (same reason as Decision 19 D).
+
+Naming:
+  Library components: names generated from the helper and its input (15); users cannot
+    give them a name. IP is "ip" (IdentityConstants.IP_NAME, the single source).
+  Custom components: user-chosen name; allowed characters letters, digits, _ . -
+  Reserved names:
+    Options: one hard-coded name / a static set in the constants file / self-registering
+             library identities / auto-prefixing custom names
+    DECIDED: static set IdentityConstants.RESERVED_NAMES = {"ip"}, checked
+    case-insensitively, ONLY for custom components (the only place a user types a name;
+    library names always carry a prefix or are the reserved name itself).
+```
+
+### 33E: Custom resolvers
+
+```text
+  resolver(ctx) -> value: exactly one parameter, checked when the identity is created
+    (callables whose signature cannot be read are accepted).
+  Accepted values: the supported value types (Decision 36), turned into str.
+  None or "" -> 500 (IdentityResolverError): an empty value would put every such
+    request into ONE bucket.
+  Any exception -> 500, except MissingIdentity raised on purpose -> 401.
+  No dependency injection, no declared argument list: custom resolvers read ctx
+  directly; their wrong lookups surface at request time (accepted trade-off).
+```
+
+## DECISION 34: What do from_path and the body helper read?
+
+```text
+Problem:
+  from_path("item_id") reads the RAW path value: /items/042, /items/0042 and /items/42
+    are item 42 for the endpoint (item_id: int = 42) but three different counters.
+  from_body("username") SEARCHED every endpoint argument for a model with that field:
+    two such models -> the first wins silently; none -> a 401 on every request.
+
+Options (from_path):
+  A) Keep raw, document it        - the validated value is available via from_argument
+  B) Read the validated argument  - from_path becomes argument_based
+DECIDED (from_path): A - raw value, documented.
+  Docs: from_path gives the value exactly as written in the URL. For the validated,
+  normalised value (042 -> 42, one counter) use from_argument("<path parameter name>"),
+  which reads what the endpoint received. Default flags stay shared=True, claimed=True.
+
+Options (body):
+  A) Keep the field search
+  B) Name the argument: from_body(field, argument="body")
+  C) Name the model type: from_model(field, model=LoginRequest)
+  D) C, plus a raw from_body(field) reading the request's JSON body
+Pros / Cons:
+  Search (A)     - ambiguous with two models; silent 401 when none matches
+  Argument (B)   + exact
+                 - the parameter name differs per endpoint, so one identity object
+                   cannot serve login(body: ...) and reset(payload: ...)
+  Model (C)      + the field is checked against model.model_fields when the identity
+                   is created: a typo fails at import
+                 + one identity serves every endpoint that takes that model, whatever
+                   the parameter is called
+                 + validated by FastAPI, startup-checkable
+  Raw body (D)   - reading the body is async, resolvers are sync: the wrapper would
+                   have to read it and the context would need a new field
+                 - raw values are attacker-shaped (same issue as the raw path)
+                 - nothing it covers that from_model does not: every FastAPI body has a
+                   model; a dict body can use from_argument or a custom identity
+DECIDED (body): C - from_model; from_body is dropped.
+  Identity.from_model(field, model, *, field_type=None, shared=False, claimed=True)
+    field, model required; field_type optional: the model field's declared type must be
+    exactly this (looking through "| None"), checked when the identity is created
+  Name:      model.<Model.__name__>.<field>   e.g. model.LoginRequest.username
+             (two models with the same field are different identities; renaming the
+              model class changes the keys and resets its counters, like a route rename)
+  Kind:      model_based (its own kind, so its keys never mix with argument_based)
+  Matching:  EXACT type only, no subclasses (endpoints declare concrete models; a base
+             class could match several arguments of one request)
+  At creation:     field must be in model.model_fields, else error; field_type (if given)
+                   must match that field's declared type
+  Startup check:   the endpoint must have EXACTLY ONE parameter whose annotation is the
+                   model (looking through Annotated[...] and "| None"):
+                   none -> error; two or more -> error (ambiguous)
+  Request time:    the one argument whose type is exactly the model; read .<field>
+                   None / "" -> 401 (MissingIdentity), as every library component
+
+Components (implementation of 33B):
+  _EndpointArgumentComponent (abstract)   reads a resolved endpoint argument; carries
+                                          the startup check
+  |-- argument_based   argument: str (required, a parameter name)
+  |                    argument_type: type | None (optional: the parameter's annotation
+  |                    must be exactly this type, checked at startup)
+  |-- model_based      field: str (required, an attribute of the model)
+  |                    source_model: pydantic model class (required)
+  |                    field_type: type | None (optional: the field's declared type must
+  |                    be exactly this, checked at creation)
+  Identity.arguments lists the names, Identity.source_models lists the models.
+  from_argument(name, *, argument_type=None, ...) exposes the type check,
+  e.g. from_argument("user_id", argument_type=int, claimed=False).
+```
+
+## DECISION 35: Can from_argument read an attribute of an argument?
+
+```text
+Problem: from_argument(name, attribute=None) (Decision 17) could read a value inside an
+  endpoint argument, e.g. current_user.id. The value then has a type of its own, which
+  the type checks (argument_type, Decision 34) cannot see from the parameter's
+  annotation (User) - the target value is current_user.id, not current_user.
+
+Options:
+  A) Keep attribute, and also check the attribute's declared type on the class
+  B) Remove attribute: from_argument reads the WHOLE argument
+
+Pros / Cons:
+  Keep (A)    - the attribute's type is only readable for some classes (pydantic models,
+                dataclasses, annotated classes); ORM models or plain classes cannot be
+                checked
+              - two ways to read inside a pydantic model (from_argument + attribute,
+                from_model)
+  Remove (B)  + from_argument picks simple values only: its type IS the parameter's
+                annotation, so name and type checks are always exact
+              + objects are covered elsewhere: pydantic models by from_model (with
+                field and field_type checks), anything else by a custom identity
+              - a dependency returning a whole user object needs either from_model
+                (if it is a pydantic model), a custom identity, or a dependency that
+                returns the id itself
+
+DECIDED: B - from_argument(name, *, argument_type=None, shared=False, claimed=True)
+  reads ctx.endpoint_kwargs[name]; name argument.<name>.
+```
+
+## DECISION 36: Which value types can an identity have?
+
+```text
+Problem: an identity value is turned into text and hashed into the key. The text must
+  be ONE stable form per value: a repr with a memory address gives every request a new
+  bucket (the limit never triggers); a float has several forms (1.0, 1, 1e0); a flag
+  (bool) as an identity is almost always a mistake. Until now the rule was a hard-coded
+  check in the value conversion only.
+
+Options:
+  A) Refuse what is known to be bad (a deny list)
+  B) One list of supported types, used for values AND for declared types
+
+Pros / Cons:
+  Deny (A)      - every new kind of bad value needs a new rule; types are only checked
+                  at request time
+  Allow (B)     + one place to read and extend (the constants file)
+                + the same list checks declared types early: argument_type / field_type
+                  at creation, a model field's declared type at creation, an endpoint
+                  parameter's annotation at startup
+
+DECIDED: B.
+  IdentityConstants.VALUE_CONVERTERS = {          type -> converter (one place, no if/else)
+      StrEnum:   v.value,
+      IntEnum:   str(v.value),
+      str:       str.__str__(v)     plain text even for str subclasses
+      int:       int.__repr__(v)    plain digits even for int subclasses
+      UUID:      str(v),
+  }
+  IdentityConstants.SUPPORTED_VALUE_TYPES   = tuple(VALUE_CONVERTERS)   (the keys)
+  IdentityConstants.UNSUPPORTED_VALUE_TYPES = (bool,)        (bool is a subclass of int)
+  The converter is found by walking the value's class hierarchy (MRO): StrEnum / IntEnum
+  are found before str / int. A type is supported if a converter is found and it is not
+  an unsupported type. Plain Enum is not supported (its value can be anything, e.g. a
+  tuple); StrEnum and IntEnum guarantee a str / int value.
+
+  Conversion (request time, every component kind, custom included):
+    None, or a converted value of "" -> missing (401 library, 500 custom, 9B)
+    no converter found               -> 500
+
+  Checks, in this order:
+    argument_based (startup, the endpoint's parameter):
+      1. the parameter exists
+      2. if annotated: the annotation (through Annotated[...] and "| None") must be a
+         supported type
+      3. if argument_type is given: the annotation must be exactly argument_type;
+         an unannotated parameter cannot be verified -> error
+         (no argument_type and no annotation -> nothing to check)
+    model_based (creation): the model field's declared type must be supported; if
+      field_type is given it must be exactly that declared type
+    argument_type / field_type themselves must be supported types (creation)
+
+  IP (Decisions 18, 18A): the value must be a str and a valid IPv4 / IPv6 address
+    (ipaddress.ip_address), else 500; IP.from_argument fixes argument_type=str, so the
+    endpoint's parameter must be annotated str.
+```
+
+## DECISION 37: Rule shortcuts; who builds the resolvers?
+
+### 37A: Rule shortcuts
+
+```text
+Problem: Rule(5, Window.HOUR) repeats the window on every rule.
+
+Options:
+  A) Rule(limit, window) only
+  B) Subclasses with the window fixed: MinuteRule(5), HourRule(5), DayRule(5)
+
+Pros / Cons:
+  Rule only (A)    + one way to write a rule
+  Shortcuts (B)    + shorter, reads like the limit it means
+                   + the window cannot be passed (field(init=False)), so HourRule(5,
+                     Window.DAY) is impossible
+                   - HourRule(5) != Rule(5, Window.HOUR) (dataclass equality needs the
+                     same class); harmless: policy checks compare WINDOWS, not rules
+
+DECIDED: B, alongside Rule (both accepted wherever a Rule is).
+```
+
+### 37B: Who builds the resolvers of library components?
+
+```text
+Problem: request / argument / model components store their source (argument, field,
+  source_model), so a component could build its own resolver from those fields instead
+  of receiving one from the Identity factories (from_*, IP).
+
+Options:
+  A) Injected: each factory builds the resolver and passes it to the component
+  B) Built by the component from its own fields; only custom components get a
+     resolver from outside
+
+Pros / Cons:
+  Injected (A)   + a factory can add behaviour of its own without a new component class,
+                   e.g. IP and IP.from_argument validate the value is an IP address
+                   (Decision 36) while using the plain request / argument components
+                 + components stay generic: one argument component serves from_argument
+                   and IP.from_argument
+                 - the resolver is a function, not visible as a field
+  Built (B)      + the component fully describes itself
+                 - every special behaviour (IP validation) needs its own component class
+
+DECIDED: A - injected by the Identity factories. Components keep their source fields
+  (argument, argument_type, field, field_type, source_model) for the checks.
+  Value conversion (StrEnum / IntEnum / int / UUID -> str, Decision 36) is NOT part of
+  the resolver: it is done by the component for every kind.
+```
+
+## DECISION 38: How is a Policy written and checked?
+
+```text
+Problem: Decisions 5A, 10, 13C, 13E and 14 say what a policy holds and which
+  combinations are refused; the constructor, its defaults and its errors were open.
+
+38A - Rules: one list argument or varargs?
+  Options:
+    A) rules=[...]   one argument, works directly with a dataclass, easy from config
+    B) *rules        Policy("login_ip", IP, MinuteRule(5), HourRule(20), ...)
+  Pros / Cons:
+    A  + matches the older examples; - one more wrapper
+    B  + reads like the list of limits it is; - name and key_by become positional,
+         everything after the rules keyword-only; a list from config needs *unpacking
+  DECIDED: B - Policy(name, key_by, *rules, on_limit_exceeded=Reject(),
+                      on_cache_failure=OnCacheFailure.FAIL_CLOSED,
+                      reset_on_success=False)
+  REVISED by Decision 42: the name becomes optional and keyword-only:
+    Policy(key_by, *rules, name=None, on_limit_exceeded=Reject(),
+           on_cache_failure=OnCacheFailure.FAIL_CLOSED, reset_on_success=False)
+
+38B - Defaults
+  on_limit_exceeded = Reject()       (always allowed, Decision 14; Reject is frozen, so
+                                      one shared default instance is safe)
+  on_cache_failure  = FAIL_CLOSED    (protection is never bypassed by default;
+                                      FAIL_OPEN must be chosen explicitly, Decision 2)
+  reset_on_success  = False
+
+38C - Checks at creation, in this order
+  1. name: check_name (letters, digits, _ . -), the same rule as identity names;
+     when not given, it defaults to key_by.name (Decision 42)
+  2. rules: 1 to 3                                  -> RuleCountError
+  3. each rule is a Rule (shortcuts included)       -> TypeError
+  4. each window at most once                       -> DuplicateWindowError
+  5. key_by is an Identity, on_limit_exceeded an Action, on_cache_failure an
+     OnCacheFailure, reset_on_success a bool        -> TypeError
+  6. reset_on_success on an identity shared in every part (13E)
+                                                    -> SharedIdentityResetError
+  7. a lockout (Lockout, RandomLockout, EscalatingLockout) on an identity claimed in
+     every part (14); Reject always allowed          -> ClaimedIdentityLockoutError
+
+38D - Errors (all ValueError subclasses; attributes for code that catches them)
+  RuleCountError(policy_name, count)                         "between 1 and 3"
+  DuplicateWindowError(policy_name, existing, duplicate)     the two Rule objects
+  SharedIdentityResetError(policy_name, identity_name)
+  ClaimedIdentityLockoutError(policy_name, identity_name, action)
+  errors.py imports Rule only under TYPE_CHECKING (no runtime import, no circular
+  import risk).
+
+38E - Reading a policy
+  Read-only properties: name, key_by, rules, on_limit_exceeded, on_cache_failure,
+  reset_on_success. rules is a tuple, always in minute, hour, day order, whatever
+  order the rules were given in.
+```
+
+## DECISION 39: What does a Budget hold?
+
+```text
+Problem: a budget (6A) owned ONE policy, so one identity. A shared limit could not do
+  what an endpoint can (Decision 11): limit per IP AND per account at once, across
+  /login, /login/otp and /forgot-password.
+
+Options:
+  A) One policy per budget (as before)
+  B) Several budgets on one endpoint: @shared_rate_limit(auth_ip, auth_user)
+  C) A budget holds a fixed set of policies: Budget("auth", auth_ip, auth_user)
+
+Pros / Cons:
+  One policy (A)     - shared limits cannot combine identities
+  Several (B)        + each budget stays one identity
+                     - two names to keep in step; endpoints can combine budgets
+                       differently, so "the auth limit" means different things per door
+  Set of policies (C)+ the same multi-identity protection @rate_limit has (11)
+                     + the budget still means exactly ONE thing (6A): a fixed set,
+                       owned by the budget; endpoints only join
+                     + a budget is just a name that makes a set of policies shareable
+
+DECIDED: C.
+
+39A - PolicySet
+  An immutable tuple of policies, used by budgets (and by the decorator / limiter for
+  an endpoint's policies). Checks when created, in this order:
+  On the whole set:
+    1. at least one policy                       -> EmptyPolicySetError
+    2. at most PolicyConstants.MAX_POLICIES (5)  -> PolicyCountError
+       (every policy adds keys to the one atomic check each request runs)
+    3. every item is a Policy (a Budget is not)  -> TypeError
+       (all items first, so a later non-Policy never fails with AttributeError)
+  For each pair of policies, in the order written:
+    4. the same name                             -> DuplicatePolicyNameError
+       (policy names are not in keys, but errors and logs must tell them apart;
+        default names, 42, can collide: IP and IP.from_argument are both "ip")
+    5. equal identities (Decision 40: class + components; any order)
+                                                 -> DuplicateIdentityError
+       (the same value would be limited twice on one endpoint)
+    6. the same key signature: the identity's sorted (kind, name) pairs (42)
+                                                 -> IdentityKeyClashError
+       (identities that are not equal - e.g. two custom "tenant" over different
+        functions - but write the same keys whenever their values are equal;
+        IP vs IP.from_argument differ in kind, so allowed)
+  Then stored SORTED by the identity's key order: its components' (kind order, name)
+  pairs (kind order of 40C: request_based, argument_based, model_based, custom).
+    - the key order is unique within a set (check 6), so the order is total: the
+      same policies in any order give the same PolicySet, and == (plain tuple
+      equality) is order-independent
+    - every set iterates in one fixed order, so the keys passed to the script are
+      always in the same order
+    - the checks run before sorting, so errors name policies in the order written
+    - iteration, identities and repr follow the sorted order, not the written one
+    - Rejected: a custom __eq__ (tuple's __hash__ would then disagree) and frozenset
+      comparison (needs Policy and every action to be hashable)
+    Example: PolicySet(by_tenant, by_user_id, by_ip, by_device)
+             -> (by_device [header.x-device], by_ip [ip], by_user_id
+                 [argument.user_id], by_tenant [tenant])
+  Policy and PolicySet are unhashable (Policy defines __eq__ without __hash__);
+  nothing hashes them, the registry keys budgets by name.
+  Helpers: identities; on_cache_failure (FAIL_CLOSED if any policy is FAIL_CLOSED, 11);
+  check_signature(signature, endpoint_name) for every policy (17, 18A, 34).
+  Not checked here: "one identity name = one definition" across the whole limiter
+  (Decision 9) - a set never holds two equal names; the limiter registry (build step
+  11) sees every policy of every endpoint and compares Identity.definitions there.
+
+39B - Budget
+  Budget(name, *policies, count=CountMode.ALL, failure_statuses={401, 403})
+  - name: check_name (it goes into the keys: rl:{budget:<name>:<identity>:...}, 6)
+  - policies: a PolicySet (39A); a budget is not a Policy and cannot hold a budget
+  - count: a CountMode                           -> TypeError otherwise
+  - failure_statuses: a collection (not a str) of int status codes, each 400-499,
+    stored as a frozenset copy                   -> TypeError / InvalidFailureStatusError
+    checked by validate_failure_statuses(statuses, count, owner) (statuses.py), shared
+    with the decorator; owner is "budget 'auth'" or "endpoint 'login'"
+    (a 5xx is never a failure, 13B, so it would silently never match)
+  - empty failure_statuses with count=FAILURES   -> InvalidFailureStatusError
+    (no request would ever count)
+  - count / failure_statuses apply to all policies of the budget (26)
+  - everything else stays per policy: reset_on_success, lockouts, on_cache_failure
+    (FAIL_CLOSED wins), Retry-After (the longest reported lockout) - as in 11
+  - read-only properties: name, policies, count, failure_statuses
+  The same Policy object may also be used alone (@rate_limit(policy)) or in another
+  budget: the keys differ (endpoint code vs budget name), so counters are never shared.
+  Unique budget names per limiter: the limiter registry (6B, build step 11).
+
+39C - Errors (all ValueError subclasses)
+  EmptyPolicySetError()
+  PolicyCountError(count)                          .count
+  DuplicatePolicyNameError(first, second)          .name, .first, .second
+  DuplicateIdentityError(first, second)            .first, .second
+  IdentityKeyClashError(first, second)             .first, .second
+  InvalidFailureStatusError(owner, statuses, detail)         .owner, .statuses
+```
+
+## DECISION 40: How are components and identities compared and ordered?
+
+```text
+Problem: identities were compared by their component NAMES only (33D). Two custom
+  identities with different names over the same function, Identity("id1", f) and
+  Identity("id2", f), read the same value but counted as different. And comparing by
+  names made IP and IP.from_argument the same identity although they read different
+  sources.
+```
+
+### 40A: Component equality
+
+```text
+Options:
+  A) By name only
+  B) By the SOURCE of the value: class + what defines the source
+
+Pros / Cons:
+  Name (A)    - custom names are free labels: one function can hide behind two names
+  Source (B)  + equality means "reads the same value"
+              + library components: the generated name IS the source
+                (header.x-api-key, argument.user_id, model.LoginRequest.username)
+              + custom components: the resolver function
+
+DECIDED: B.
+  request_based / argument_based / model_based   equal if same class and same name
+  custom                                         equal if same class and same resolver
+                                                 (==, so the same bound method counts)
+  REVISED: custom components are equal if same class, same NAME and same resolver.
+    Reason: equality now means "exactly the same component". The name is in the key,
+    so a different name is a different counter; Identity("id1", f) and
+    Identity("id2", f) are different (same value under two names is allowed, at worst
+    redundant). The dangerous case - same name, different resolver, so the same keys -
+    is not an equality question; PolicySet refuses it by (kind, name) (Decision 42).
+  shared / claimed are NOT compared: they are safety labels, they do not change which
+  value is read. __hash__ hashes the class and the resolver (the resolver's hash, or
+  its id() if unhashable); it leaves out the name, which stays consistent with __eq__
+  (equal components always hash equally).
+  Limit: "same resolver" means the same function object; two separately written lambdas
+  (or two partial(...) objects) that behave alike count as different.
+```
+
+### 40B: Identity equality
+
+```text
+DECIDED: equal if same class and same sorted components; __hash__ hashes the same
+  (class, components).
+  IP vs IP.from_argument(x)     different (different sources, different keys) - 18A
+  Identity("id1", f) vs ("id2", f)   different (revised 40A: the name is compared)
+  Identity("t", f) vs ("t", g)       different (but same keys -> PolicySet, 42)
+  IP | user vs user | IP        equal (order-independent)
+```
+
+### 40C: Component order
+
+```text
+Options:
+  A) By name
+  B) By kind (request_based, argument_based, model_based, custom), then by name
+
+DECIDED: B - components implement __lt__ on (kind order, name); the kind order is the
+  declaration order of IdentityComponentKind (its order property). Keys read grouped:
+  ip|header.x-device|argument.user_id|model.LoginRequest.username|tenant.
+  Changes every key once (done before anything reached Redis).
+  Two custom components with the same name and different resolvers are neither equal
+  nor ordered (__lt__ false both ways); harmless, because | refuses equal names
+  BEFORE sorting (40D, check 2).
+```
+
+### 40D: Checks when combining with |
+
+```text
+In this order:
+  1. count: more than IdentityConstants.MAX_COMPONENTS (currently 5) components
+                                                       -> IdentityComponentCountError
+  2. a component name used on both sides               -> DuplicateComponentNameError
+     (two parts would write the same key segment; also refuses IP | IP.from_argument)
+  3. an equal component on both sides                  -> DuplicateComponentError
+     Since the 40A revision equal components always have equal names, so check 2
+     always fires first and this check can no longer trigger. Keep it as a
+     safeguard or remove it: open.
+  4. build: Identity._from_components checks the count again, then sorts (40C)
+All errors are ValueError subclasses:
+  IdentityComponentCountError(component_names, maximum)  .component_names, .maximum
+  DuplicateComponentNameError(name)                      .name
+  DuplicateComponentError(first, second)                 .first, .second
+```
+
+## DECISION 41: Must a custom identity have a name?
+
+```text
+Problem: every name the user must type makes the library harder to use. Components and
+  library identities (IP, from_*) already get generated names; only custom identities
+  (Identity(name, resolver)) need a user-given name. Could it be optional or removed?
+  The name is part of every key (the key segment and the hashed kind[name]value, 33C),
+  so whatever produces it must give the SAME name in every process and after every
+  restart.
+
+Options:
+  A) Mandatory (as now)          Identity("tenant", get_tenant)
+  B) Optional, default from the  Identity(get_tenant) -> "myapp.limits.get_tenant"
+     function's module + qualname (lambdas / factory-made functions / bound methods
+                                  must still pass name=)
+  C) Removed, always derived     only module-level functions allowed
+  Rejected outright: hash(resolver) or id(resolver) - based on the memory address, so
+    they change on every restart and differ between worker processes: counters would
+    be lost on restart and split per worker.
+
+Pros / Cons:
+  Mandatory (A)  + keys independent of refactoring: renaming the function or moving it
+                   to another module changes nothing in Redis (counters and lockouts
+                   survive the deploy)
+                 + lambdas, factory-made functions and bound methods all work
+                 + readable keys and errors (rl:{...:tenant:...}, MissingIdentity: tenant)
+                 - one name to type per custom identity
+  Optional (B)   + no name needed for module-level functions
+                 - without a name, renaming or moving the function silently starts new
+                   counters and frees locked-out clients on the next deploy
+                 - two ways to name; lambdas and factories still need name=
+  Removed (C)    - every refactor resets limits; lambdas, factories and bound methods
+                   cannot be used at all
+
+DECIDED: A - the name stays mandatory.
+  The name is the identity's stable anchor in Redis, chosen by the user and independent
+  of the code.
+  Changing the resolver while keeping the name is an in-place update: keys depend on
+  name, kind and VALUE, not on the function, so
+    - where the new resolver returns the same values, the keys are the same and
+      counters / lockouts carry over (usually what is wanted);
+    - where it returns different values, those use new keys; the old keys expire by
+      their own TTLs (rule windows, lockout durations).
+  Changing the name (or the kind) starts new keys, by design.
+  Two custom identities with different names over the same function are different
+  identities (Decision 40A, revised) with different keys; both on one endpoint are
+  allowed. Same name over different functions -> same keys -> refused by PolicySet
+  (Decision 42).
+```
+
+## DECISION 42: How are a policy's keys kept apart, and must a policy have a name?
+
+```text
+Problem: since Decision 40 compares identities by the SOURCE of their value, two
+  different identities can still have the same names, e.g. two custom identities named
+  "tenant" over different functions. Keys hold the identity names (segment) and a hash
+  of kind[name]value (33C), not the policy name (11), so such policies write the SAME
+  keys whenever their values are equal: one counter instead of two, a lockout of one
+  policy blocking the other. Separately: every name the user must type hurts usability;
+  policies always needed a name.
+
+Options (keeping keys apart):
+  A) Identity-based keys (as now) + PolicySet refuses two identities with the same
+     (kind, name) tuple
+  B) Put the policy name into the key: rl:{<endpoint>:<policy>:<identity>:<hash>}
+  C) Put the policy's index in the sorted PolicySet into the key
+  D) Any of the above, plus flushing on start to "refresh" after config changes
+
+Pros / Cons:
+  Identity-based (A) + a policy's keys depend only on what it counts: adding, removing
+                       or reordering policies never moves anyone's counters
+                     + an in-place update (see below) keeps the same keys
+                     + rolling deploys: old and new instances agree on every unchanged
+                       policy's keys
+                     + renaming a policy never touches Redis
+                     - one more check in PolicySet
+  Policy name (B)    + keys unique by construction
+                     - renaming a policy resets its counters and lockouts; longer keys
+  Index (C)          - stable only while the set never changes: adding a policy shifts
+                       the indexes, so existing counters and lockouts end up under
+                       ANOTHER policy (worse than a reset: a user can be locked by
+                       someone else's history); during a rolling deploy old and new
+                       instances number differently (same reason as 19 D, 33D)
+                     - whatever the set is sorted by is already a stable unique
+                       identifier, so the index adds nothing
+  Flush on start (D) - rejected in 20D (wipes every instance's counters and lockouts on
+                       every start, frees locked-out clients on deploy); and it cannot fix
+                       a rolling deploy, where old instances keep writing with the old
+                       numbering. Development uses limiter.flush() deliberately instead.
+
+DECIDED: A.
+  Keys: rl:{<endpoint_code>:<identity names>:<hash>}:<window> (unchanged, 11).
+  PolicySet refuses a policy whose identity's sorted (kind, name) tuple is already in
+  the set: same kinds and names -> same segment and same hash prefix -> the same keys
+  whenever the values are equal (values are only known per request, so the tuple
+  decides). IP and IP.from_argument differ in kind -> different hashes -> allowed.
+
+Policy name:
+  The name is no longer in any key, so it only serves errors and logs.
+  DECIDED: optional and keyword-only, defaulting to key_by.name:
+    Policy(key_by, *rules, name=None, on_limit_exceeded=Reject(),
+           on_cache_failure=OnCacheFailure.FAIL_CLOSED, reset_on_success=False)
+    Policy(IP, MinuteRule(5))                  -> name "ip"
+    Policy(USERNAME, HourRule(20))             -> name "model.LoginRequest.username"
+  Two policies defaulting to the same name in one set are caught by the name check
+  (DuplicatePolicyNameError); the user then names one (e.g. IP and IP.from_argument).
+  What the user names after this: custom identities (41) and budgets (6B), nothing else.
+
+In-place updates of a policy (same identity -> same keys, reinterpreted):
+  raise a limit          existing entries count against the new limit at once
+  lower a limit          a client above the new limit is rejected until entries age out
+  add a rule             a new, empty hash for that window (counts from the deploy)
+  remove a rule          its hash is no longer read and expires by its TTL
+  shorter / longer lock  existing locks keep their TTL; new locks use the new duration
+  Lockout -> Reject      an existing lock key remains until it expires; whether it is
+                         still honoured is decided with the script (build step 6)
+  Escalating steps       the strikes key stays; the current strike uses the new list
+  flags, on_cache_failure, reset_on_success, report_retry_after   no effect on keys
+  new identity (key_by)  new keys; the old ones expire by their TTLs
+  rename the policy      no effect on keys
+  During a rolling deploy, old and new instances briefly apply different settings to
+  the same keys - harmless, never a wrong attribution.
+```
+
+## DECISION 43: How does an endpoint join a budget, and must a budget be named?
+
+```text
+Problem: the budget name is in the key (rl:{budget:<name>:...}, 6) and must be unique
+  per limiter (6B). Open: does an endpoint refer to a budget by its object or by its
+  name, and could the library assign the name itself?
+```
+
+### 43A: How an endpoint refers to a budget
+
+```text
+Options:
+  A) The Budget object only    - @limiter.shared_rate_limit(auth)
+  B) The name only             - @limiter.shared_rate_limit("auth")
+  C) Both
+
+Pros / Cons:
+  Object (A)  + a typo fails at import (NameError); the editor finds every use
+              + the policies, count and failure_statuses come with the object;
+                nothing to look up
+              + sharing is visible in the code: the same object on every endpoint
+  Name (B)    - a typo is only found at bind (or never, if it creates a new budget)
+              - needs a lookup from name to Budget, so budgets must be registered
+                before the decorators run
+  Both (C)    - two ways to do one thing; carries all the cons of B
+
+DECIDED: A - @limiter.shared_rate_limit(budget) takes only a Budget object; a name
+  string is refused (TypeError). The name inside the Budget is used only for the key
+  and the registry's uniqueness check.
+  Looking a budget up by name is a separate limiter method, get_budget (Decision 44);
+  the decorator's signature does not change.
+```
+
+### 43B: Must a budget have a name?
+
+```text
+Options:
+  A) Mandatory, user-given            - Budget("auth", ...)
+  B) Assigned by the library:
+     B1) a counter (budget 1, 2, ...)
+     B2) a hash of the budget's policies
+     B3) the variable name
+
+Pros / Cons:
+  Mandatory (A)  + the same on every instance and across deploys: a stable anchor in
+                   Redis (same reasoning as custom identity names, 41)
+                 + readable in Redis
+                 - one more name to type (budgets are few and deliberate)
+  Counter (B1)   - depends on creation order: instances and deploys can disagree and
+                   counters land under ANOTHER budget (as indexes, 19 and 42)
+  Hash (B2)      - any change to a limit renames the budget: every counter and
+                   lockout resets; two budgets with equal policies silently merge
+  Variable (B3)  - not reliably readable in Python; renaming a variable resets
+                   counters
+
+DECIDED: A - the budget name stays mandatory and user-given, checked by check_name.
+  Unique per limiter through the registry (6B, build step 11).
+```
+
+### 43C: Same name, different Budget object
+
+```text
+Options:
+  A) Same object only - another object with the same name is an error,
+                        even if its configuration is equal
+  B) Equal configuration - another object is accepted if name, count,
+                        failure_statuses and policies are equal (first one kept)
+  C) First or last wins, silently
+
+Pros / Cons:
+  Same object (A)   + one rule: "a budget is one object; share it" - the same as
+                      43A (decorators take the object)
+                    + duplicated definitions (copy-paste, two modules) are caught the
+                      day they are written, before they can drift apart
+                    + a plain identity check (is); no Budget.__eq__ needed
+                    + a simple error message: "another object named 'auth'"
+                    - a budget factory (def auth_budget(): return Budget(...)) called
+                      twice fails; so does re-importing the budget's module into the
+                      same limiter (importlib.reload, a test importing the app twice)
+  Equal config (B)  + tolerates factories, re-imports and copy-pasted definitions
+                    - copies drift: editing one copy later fails at startup in a
+                      module nobody touched
+                    - needs Budget.__eq__; the error must explain WHAT differs
+                    (the comparison cost is not an argument either way: at most
+                     5 policies, once per registration, at startup)
+  Silent (C)        - one budget's counters used with another budget's rules. Ruled out.
+
+DECIDED: A - first decided as B, revised to A.
+  Registering (add_budget or a decorator, 44A):
+    same object                 -> nothing happens
+    another object, same name   -> DuplicateBudgetNameError(name, existing, duplicate),
+                                   a ValueError, at once (at import), even if the
+                                   configuration is identical:
+      "budget 'auth' is already registered with another Budget object; create the
+       budget once and pass that same object to every endpoint"
+  Copy-pasting Budget("auth", ...) into every decorator therefore fails; the docs
+  show one shared definition, imported where it is used.
+  Budget needs no __eq__.
+```
+
+## DECISION 44: How are budgets registered with the limiter, and found by name?
+
+```text
+Problem: budget names are unique per limiter (6B), so every budget must reach the
+  limiter's registry. A budget can be created beforehand or inline in the decorator.
+  When is it registered, and can code find a budget by its name (e.g. an admin route
+  that receives the name as a string)?
+```
+
+### 44A: Registration
+
+```text
+Options:
+  A) Automatic - the decorator registers the budget when it is first used
+  B) Explicit  - limiter.add_budget(budget) / RateLimiter(budgets=[...]) before use;
+                 an unregistered budget is an error
+  C) Both      - automatic, and add_budget is also public
+
+Pros / Cons:
+  Auto (A)      + nothing extra to write; no step to forget
+                + works with budgets created beforehand or inline
+                - a budget no endpoint uses is never registered (harmless: no keys)
+  Explicit (B)  + one place lists every budget
+                - an extra step that adds no safety: the decorator has the object
+  Both (C)      + add_budget exists anyway (auto-registration calls it); making it
+                  public costs little
+                + reserving names: a clash fails at the central add_budget call, not
+                  wherever the second decorator happens to be
+                + admin tooling (flush, unlock) sees every budget, even ones not yet
+                  on a route
+                - two paths; budgets may be registered but never used (-> warning)
+
+DECIDED: C - documented way: automatic. limiter.add_budget(budget) is public as well.
+  - registration runs at import (the decorator line); it needs only the Budget object,
+    not the routes, so a clash fails before bind
+  - registering the same object again does nothing (either order of add_budget and
+    decorator)
+  - another object with the same name -> DuplicateBudgetNameError at once, even if
+    its configuration is identical (43C)
+  - add_budget("auth") (a string) -> TypeError; objects only (43A)
+  - inline budgets work, but no other endpoint can join them (a second inline
+    Budget("x", ...) is another object); a plain @limiter.rate_limit does the same
+    job for one endpoint, so the docs prefer budgets created beforehand
+```
+
+### 44B: Unused budgets
+
+```text
+Options:
+  A) Error at bind
+  B) Warning at bind
+  C) Nothing
+
+DECIDED: B - at bind (when every route is known), every registered budget that no
+  endpoint uses is reported as a WARNING through the library's logger
+  (logging.getLogger("fastapi_heimdall")), not warnings.warn, so it lands in the
+  app's normal logs.
+  Reason: an unused budget has no keys and does no harm, and may be intentional (an
+  endpoint disabled by configuration); a warning still points at a forgotten
+  decorator without breaking startup.
+```
+
+### 44C: Looking a budget up by name
+
+```text
+Options:
+  A) Accept a name in the decorator: @limiter.shared_rate_limit("auth")
+  B) A separate lookup on the limiter: limiter.get_budget("auth")
+  C) No lookup
+
+Pros / Cons:
+  Name in decorator (A)  - changes the decorator signature; reverses 43A
+                         - import order: add_budget must run before every router
+                           module is imported, or it fails with "not registered"
+  get_budget (B)         + decorator stays object-only (43A)
+                         + admin routes receive names as strings from HTTP; the app
+                           needs no own name -> budget mapping
+                         - in a decorator it has the same import-order caveat, but the
+                           call is explicit in the user's code, so the cause is visible
+  None (C)               - every app keeps its own mapping for admin tools
+
+DECIDED: B - limiter.get_budget(name) -> the registered Budget.
+  - unknown name -> UnknownBudgetError(name), a KeyError subclass; its message lists
+    the registered names. Never None (a silent None fails later, far from the cause).
+  - finds only registered budgets: through add_budget, or auto-registered by a
+    decorator that has already run.
+  - the docs recommend passing the object in decorators; get_budget is mainly for
+    admin tooling (e.g. unlock, after v1).
+```
+
+## DECISION 45: How is a locked-out client unlocked?
+
+```text
+Problem: a lockout (Lockout, RandomLockout, EscalatingLockout) blocks a client until
+  its key expires. Support staff need to free one client early ("customer X was
+  locked out by mistake"), on an endpoint or in a budget. Built AFTER v1.
+```
+
+### 45A: Who triggers it
+
+```text
+Options:
+  A) A Python call on the limiter; the app exposes it through its own admin route
+  B) A route defined by the library (body / query names the policies)
+
+Pros / Cons:
+  Python call (A)  + authentication stays the app's (library boundary: no app auth)
+                   + the app chooses route, request format and who may call it
+  Library route (B)- runs an admin endpoint inside every app; its auth is app-specific
+                   - anyone reaching it can free locked-out attackers
+
+DECIDED: A. The library defines no routes. It never unlocks "the caller of the
+  request itself" (a locked-out client could free itself).
+```
+
+### 45B: How is the target named
+
+```text
+Options:
+  A) One method, target = route string or Budget  - limiter.unlock(target, values)
+  B) Two methods                                  - unlock_endpoint / unlock_budget
+
+Pros / Cons:
+  One (A)  + one API to learn
+           - a budget NAME passed as a string reads as a route; the error must explain
+  Two (B)  + mirrors the separate decorators (6C): each method takes one type
+           + explicit; a budget name passed by mistake is a TypeError at once
+           + no real branching in admin code: a caller always knows statically which
+             one it needs (like pydantic's model_validate / model_validate_json)
+           - two names for one operation (one shared internal function)
+
+DECIDED: B.
+  await limiter.unlock_endpoint(route_template, values, *, policies=None,
+                                reset_counts=False)
+    - route_template: the FULL URL TEMPLATE including every router prefix, as bind
+      found it (19): "/users/{user_id}/export", not "/users/42/export" and not the
+      path written in the decorator ("/{user_id}/export"). Prefixes are only added
+      when a router is included, so the same suffix can exist under several routers
+      (/users/... and /admin/...), each a separate endpoint with its own code and
+      counters. An endpoint limit has no name of its own; the template identifies it
+      (its code is the hash of the template, no HTTP method). The endpoint FUNCTION
+      is not accepted: one function mounted at two paths has two codes (19).
+    - unknown template -> error, never a partial match. The message suggests:
+        1. registered templates that END WITH the given path (a missing prefix):
+           "no endpoint with route '/{user_id}/export'; did you mean
+            '/users/{user_id}/export' or '/admin/{user_id}/export'?"
+        2. otherwise close matches for typos (difflib.get_close_matches over the
+           registered templates)
+        3. otherwise none
+      Suggestions are only text: the call never unlocks a guessed endpoint.
+  await limiter.unlock_budget(budget, values, *, policies=None, reset_counts=False)
+    - budget: the Budget OBJECT (as shared_rate_limit, 43A); a string -> TypeError.
+      An admin route that receives a name uses limiter.get_budget(name) (44C).
+```
+
+### 45C: What gets unlocked
+
+```text
+  values: a mapping {Identity: value}, e.g. {IP: "1.2.3.4", USERNAME: "alice"}.
+  1. Find the PolicySet and the key scope (endpoint code or budget:<name>) through
+     the registry.
+  2. A policy is unlocked only if the values cover EVERY component of its identity:
+     the key's hash covers all components together (33C), so without every value
+     the key cannot be recomputed (and cannot be found by scanning).
+       values {IP}            -> IP: yes;  IP | USERNAME: no;  USERNAME: no
+       values {IP, USERNAME}  -> all three
+     Extra values are ignored, so one call can unlock several policies.
+  3. For each covered policy (optionally only those in policies=[...], given as
+     Policy objects - no names needed): recompute the key with keys.py (the same
+     code the script uses) and delete its :lockout key; with reset_counts=True also
+     :strikes and the rule hashes.
+  4. No policy covered -> error. Never "unlock all": a missing argument must fail
+     safe; mass unlocking, if ever offered, is a separate explicit call.
+  Limit of the key layout (one hash per identity, 33C): a composite can only be
+  unlocked with all its values; lockouts mostly sit on single identities like IP.
+```
+
+## DECISION 46: Should an endpoint limit have its own object, like Budget?
+
+```text
+Problem: a shared limit is passed as an object (@limiter.shared_rate_limit(budget)),
+  an endpoint limit as loose arguments (@limiter.rate_limit(*policies, count=...,
+  failure_statuses=...)). Should endpoint limits get a public object too, e.g.
+  @limiter.rate_limit(EndpointLimit(login_ip, login_user, count=...))?
+
+Options:
+  A) Keep the arguments: @limiter.rate_limit(*policies, count=..., failure_statuses=...)
+  B) A public object:    @limiter.rate_limit(EndpointLimit(...))
+  C) Accept both
+
+Pros / Cons:
+  Arguments (A)  + the common case is one short line; nothing new to learn
+  Object (B)     + symmetric with Budget; one configuration reusable on several
+                   endpoints
+                 - confusing next to Budget: a reused Budget SHARES counters, a reused
+                   EndpointLimit would not (each endpoint keeps its own) - two
+                   look-alike objects with opposite behaviour
+                 - one more class, one more wrapping step on every endpoint
+  Both (C)       - two ways to do one thing
+
+DECIDED: A.
+  A Budget is an object because it is SHARED: several endpoints point to one thing,
+  and that thing needs a name for the key. An endpoint limit belongs to one endpoint
+  and its key comes from the route: nothing to share or name. Reuse already works:
+  policies are objects; count / failure_statuses are two keyword arguments (an app
+  may wrap them, e.g. functools.partial(limiter.rate_limit, count=..., ...)).
+  Internally the decorator still records its settings on the function (the tag of
+  Decision 19); that record is not public.
+```
+
+## DECISION 47: How are requests exempted from limits?
+
+```text
+Problem: some requests should never be limited: health checks, monitoring, internal
+  networks, staff. Where is that set, how do the levels combine, and what does an
+  exempt request do?
+```
+
+### 47A: What exempt does
+
+```text
+DECIDED: all-or-nothing. exempt is a predicate over the request; when it returns
+  True the request skips the WHOLE limit: no identity is resolved, no script call,
+  nothing counted, never a 429 or 401 from the limiter.
+  Rejected: per-policy exempt (skip one policy, check the others). Well-defined
+  (all-or-nothing then applies to the checked policies; refunds and resets only touch
+  written counters) but "exempt" would have two meanings and the script partial key
+  sets. Can be added later without changing anything else.
+```
+
+### 47B: Where it is set
+
+```text
+Options:
+  A) Limit level only (decorators)
+  B) Policy level only
+  C) Limiter-wide and limit level
+  D) Every level (limiter, limit, policy)
+  E) On the Budget (for shared limits) instead of the decorator
+
+Pros / Cons:
+  Limit only (A)     - health checks / monitoring repeated on every decorator
+  Policy only (B)    - "skip everything" needs exempt on every policy; partial key sets
+  Limiter + limit (C)+ global cases in one place, precise cases per endpoint
+  Every level (D)    - hardest to reason about ("why was this not limited?")
+  On the Budget (E)  + every endpoint of a budget exempts alike
+                     - who may use an endpoint is endpoint logic, not the budget's:
+                       the budget limits HOW MUCH, exempt decides WHO is limited
+
+DECIDED: C - limiter-wide and per decorator; not on Policy, not on Budget.
+  RateLimiter(..., exempt=fn)                             default for every limit
+  @limiter.rate_limit(*policies, ..., exempt=...)         endpoint limit
+  @limiter.shared_rate_limit(budget, exempt=...)          shared limit, per endpoint
+  For budgets this lets endpoints of one budget exempt differently. Safe: an exempt
+  request is never written, so the shared counters only ever hold real, counted
+  requests and keep one meaning - unlike count (26), which changes what the counters
+  mean and therefore stays on the Budget.
+```
+
+### 47C: How the levels combine
+
+```text
+Options:
+  A) OR       - exempt if any level says so
+  B) Override - the most specific level that is set wins
+
+Pros / Cons:
+  OR (A)        + simple; a lower level can only add exemptions
+                - an endpoint cannot opt out of the limiter-wide exemption
+  Override (B)  + a sensitive endpoint (login, payment) can exempt nobody
+                - three states to understand
+
+DECIDED: B - default / override.
+  decorator exempt=None (default)  -> inherit the limiter's predicate (none if unset)
+  decorator exempt=fn              -> fn replaces the limiter's predicate
+  decorator exempt=False           -> nobody is exempt here, not even the limiter's
+                                      exemptions
+```
+
+### 47D: Security
+
+```text
+  The predicate must rely only on PROVEN values: the connection IP (proxies resolved
+  by the server, 18), or a user the app's auth already verified. A header or cookie
+  ("X-Internal: true") can be sent by anyone and turns exempt into a bypass of every
+  limit - same reasoning as claimed identities (14). The library cannot check this
+  (the predicate is arbitrary); the docs say it at every exempt parameter.
+  Not decided yet (build step 9): the predicate's exact signature (sync / async, the
+  context it receives) and what an exception inside it does.
+  Values: the limiter takes None or a function; a decorator takes None, a function
+  or False; exempt=True is refused (TypeError) - removing the decorator is the
+  honest way to switch a limit off.
+```
+
+### 47E: Per-policy exempt (planned, after v1)
+
+```text
+  Not in v1: every current case (health checks, monitoring, internal networks, staff)
+  is covered by 47B, and it touches the script (partial key sets; refunds and resets
+  must know which policies were written). Adding it later changes nothing in v1: a new
+  optional Policy(..., exempt=...) argument; existing setups behave as before.
+  Order when added:
+    1. the limit-level gate (limiter -> decorator, 47C); exempt -> the whole limit is
+       skipped, nothing below runs
+    2. otherwise each policy's own exempt filters only that policy (not checked, not
+       written)
+    3. every policy filtered out -> treated as exempt (no script call)
+    4. the remaining policies are checked all-or-nothing (2); refunds and
+       reset_on_success only touch those
+  A policy's exempt is a FILTER, not part of the override chain: it can only remove
+  its own policy, never cancel the limit-level decision.
+  For shared limits it sits inside the Budget (the budget owns its policies), so every
+  endpoint of the budget applies it alike - consistent with 26.
 ```
