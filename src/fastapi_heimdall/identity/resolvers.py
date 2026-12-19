@@ -4,6 +4,7 @@ import binascii
 from typing import Any
 
 from fastapi_heimdall.identity.context import IdentityContext
+from fastapi_heimdall.errors import HeimdallTypeError
 
 
 def _model_field(ctx: IdentityContext, model: type, field_name: str) -> Any:
@@ -11,7 +12,7 @@ def _model_field(ctx: IdentityContext, model: type, field_name: str) -> Any:
     if not matches:
         return None
     if len(matches) > 1:
-        raise TypeError(f"{len(matches)} endpoint arguments are of type {model.__name__}, expected one")
+        raise HeimdallTypeError(f"{len(matches)} endpoint arguments are of type {model.__name__}, expected one")
     return getattr(matches[0], field_name)
 
 
@@ -51,6 +52,6 @@ def _valid_ip(value: Any) -> Any:
     if value is None or value == "":
         return value
     if type(value) is not str:
-        raise TypeError(f"an IP address must be a str, got {type(value).__name__}")
+        raise HeimdallTypeError(f"an IP address must be a str, got {type(value).__name__}")
     ipaddress.ip_address(value)
     return value

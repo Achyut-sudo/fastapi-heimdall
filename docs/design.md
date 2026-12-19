@@ -136,7 +136,9 @@ publishable on its own. An app uses it like any third-party library.
   Updated for 32    - Decisions 5C, 24.
   Decision 33 (new) - identity internals: Identity = sorted tuple of internal components
                       of three kinds (request_based / argument_based / custom); value
-                      hashed as kind[name]value joined by ":"; compared by component
+                      hashed as kind[name]value joined by ":" (revised by 48:
+                      key part <code>[name]|..., hash over <length>[<value>] joined
+                      by "|"); compared by component
                       names; library-generated helper names; reserved names for custom;
                       custom resolver rules; only Identity is public and pipeable.
   Updated for 33    - Decisions 9, 9B, 9D, 11, 15, 18A.
@@ -209,6 +211,37 @@ publishable on its own. An app uses it like any third-party library.
                       (rate_limit and shared_rate_limit); None inherits, a function
                       replaces, False exempts nobody; not on Policy or Budget.
   Updated for 47    - Decisions 6C, 26.
+  Decision 48 (new) - every hashed value carries its length: <length>[<value>],
+                      values joined by "|"; the readable part of the key is
+                      <kind code>[name]|... (r/a/m/c, precomputed per identity);
+                      RateLimiter(long_keys=True) uses full kind words instead.
+  Updated for 48    - Decisions 9D, 33 (33C).
+  Decision 49 (new) - internal limit objects: the decorators create an _EndpointLimit or
+                      a _SharedLimit (common base _Limit) and tag the function with it
+                      (inject_self, stacking guard); a limit holds many _Route
+                      (template + method); bind fills and freezes them
+                      (UnboundEndpointError; bind(app, strict=...)); not public.
+  Decision 50 (new) - KeySettings(prefix, long_keys, hash_value): the Redis / key
+                      settings of a limiter, one frozen object passed to keys.py.
+  Decision 51 (new) - logging: LogSettings(logger_name, log_values, log_hash_values);
+                      values in logs off by default; with log_values=True,
+                      log_hash_values must be given (True hashed, False raw);
+                      logger_name None ->
+                      "fastapi_heimdall", False -> off, a str -> that stdlib logger;
+                      the library never configures logging; one finished string per call.
+  Updated (scope)   - the budget scope is budget[<name>] (no ":" inside a section);
+                      Decisions 6, 6A, 8A, 39B, 43, 45C, 49.
+  Decision 52 (new) - one root exception: every error the library raises subclasses
+                      HeimdallError (with HeimdallTypeError / HeimdallValueError /
+                      HeimdallRuntimeError for the built-in categories).
+  Decision 53 (new) - public API grouped by namespace: each public name has ONE path
+                      (fastapi_heimdall.actions / .identity / .rules / .policy /
+                      .budget / .settings / .errors); the root exports only
+                      RateLimiter (once it exists).
+  Decision 54 (new) - pluggable storage: RateLimiter(storage=...) takes any object
+                      implementing the Storage interface (high-level, atomic
+                      operations); v1 ships RedisStorage and InMemoryStorage.
+  Updated for 54    - Decision 20A.
 ```
 
 ## CORE CONCEPTS
@@ -505,7 +538,11 @@ Pros / Cons:
 
 DECIDED: C - per endpoint by default, explicit Budget for sharing.
   Per endpoint key: rl:{<endpoint_code>:<identity_type>:<hash>}:<window>  (code: Decision 19)
-  Budget key:       rl:{budget:<budget_name>:<identity_type>:<hash>}:<window>
+  Budget key:       rl:{budget[<budget_name>]:<identity_type>:<hash>}:<window>
+  REVISED (Decision 49): the budget scope is written budget[<name>], never
+  budget:<name> - ":" only separates the key's sections, never parts inside one.
+  The brackets cannot occur in an endpoint code (hex) or a budget name (check_name),
+  so a budget scope can never equal an endpoint scope.
   (hash tags: 8A, hashed value: 9C)
 ```
 
@@ -526,7 +563,7 @@ Pros / Cons:
                       at 7 entries /login rejects, /otp allows -> attacker uses /otp
                   - Different key_by -> different keys -> nothing is shared
                       /forgot-password with key_by user writes to
-                      rl:budget:auth:user:..., not rl:budget:auth:ip:...
+                      rl:budget[auth]:user:..., not rl:budget[auth]:ip:...
 
 DECIDED: Budget owns the policy.
   REVISED by Decision 39: a budget owns a fixed SET of policies (one or more, each with
@@ -750,7 +787,7 @@ Pros / Cons:
 
 DECIDED: Hash tags from day one. Single Redis vs Cluster stays open.
   Per endpoint: rl:{<endpoint_code>:<identity_type>:<hash>}:<window>
-  Budget:       rl:{budget:<budget_name>:<identity_type>:<hash>}:<window>
+  Budget:       rl:{budget[<budget_name>]:<identity_type>:<hash>}:<window>
   Example (endpoint code of /api/auth/login, Decision 19):
     rl:{0601f3f5960a:ip:9f86d081884c7d65}:minute
     rl:{0601f3f5960a:ip:9f86d081884c7d65}:hour
@@ -910,11 +947,13 @@ DECIDED: C - Identity objects supporting |; customs fully combinable.
     - Parts sorted by KIND (request_based, argument_based, model_based, custom), then
       by NAME, when building the key (Decision 40)
       -> IP|tenant and tenant|IP give the same key
-    - Values joined before hashing as kind[name]value, in that order, joined by ":"
-      e.g. "request_based[ip]1.2.3.4:model_based[model.LoginRequest.username]alice"
-      (Decisions 33, 40)
-      (naive concat collides: "1.2.3.4"+"15" == "1.2.3.41"+"5"; the fixed
-       kind[name] prefix of every part prevents that)
+    - Key part (readable): every component as <kind code>[<name>], in that order,
+      joined by "|", e.g. r[ip]|m[model.LoginRequest.username]   (Decision 48)
+    - Hashed: only the values, each as <length>[<value>], in that order, joined by
+      "|", e.g. "7[1.2.3.4]|5[alice]"   (Decisions 33, 40, 48)
+      (naive concat collides: "1.2.3.4"+"15" == "1.2.3.41"+"5"; the per-value
+       length marks where every value ends, so no two value tuples give the same
+       string - 48)
     - Key segment = component names joined by "|" (no spaces), in the same order,
       e.g. ip|model.LoginRequest.username
     - Any part missing -> 401 (built-in) or 500 (custom), per 9B
@@ -1838,6 +1877,8 @@ DECIDED: C - tag + discovery, endpoint part = short hash of the URL template.
 ```text
   limiter = RateLimiter(redis=<async Redis client>, prefix="rl",
                         default_policy=<Policy used by @rate_limit()>)
+  REVISED by Decision 54: the backend is a Storage object, not a Redis client:
+    RateLimiter(storage=RedisStorage(<async Redis client>) | InMemoryStorage(), ...)
   The limiter's defaults (prefix, default policy) are part of initialisation.
   default_policy is optional (Decision 27).
   Created at import time, so routers can use @limiter.rate_limit(...) (Decision 21).
@@ -2546,6 +2587,11 @@ Composite: components sorted by kind then name (Decision 40), joined by ":"
   Unambiguous enough: within a component the prefix kind[name] is fixed; across
   components a crafted value could only mimic parts the attacker could send anyway,
   because proven parts sit at fixed positions the attacker cannot change.
+  REVISED by Decision 48: "unambiguous enough" is replaced by an exact encoding,
+  and kind[name] moves out of the hash into the readable part of the key:
+    key part:  r[ip]|m[model.LoginRequest.username]
+    hashed:    7[1.2.3.4]|5[alice]    (<length>[<value>], joined by "|")
+  The kind is still part of every key (now readable), so the reasons below hold.
 
 Kind in the hash?
   Keep  + a change of source (IP -> IP.from_argument) is a config change: fresh keys
@@ -2930,7 +2976,7 @@ DECIDED: C.
 
 39B - Budget
   Budget(name, *policies, count=CountMode.ALL, failure_statuses={401, 403})
-  - name: check_name (it goes into the keys: rl:{budget:<name>:<identity>:...}, 6)
+  - name: check_name (it goes into the keys: rl:{budget[<name>]:<identity>:...}, 6)
   - policies: a PolicySet (39A); a budget is not a Policy and cannot hold a budget
   - count: a CountMode                           -> TypeError otherwise
   - failure_statuses: a collection (not a str) of int status codes, each 400-499,
@@ -3032,14 +3078,20 @@ DECIDED: B - components implement __lt__ on (kind order, name); the kind order i
 In this order:
   1. count: more than IdentityConstants.MAX_COMPONENTS (currently 5) components
                                                        -> IdentityComponentCountError
-  2. a component name used on both sides               -> DuplicateComponentNameError
-     (two parts would write the same key segment; also refuses IP | IP.from_argument)
-  3. an equal component on both sides                  -> DuplicateComponentError
-     Since the 40A revision equal components always have equal names, so check 2
-     always fires first and this check can no longer trigger. Keep it as a
-     safeguard or remove it: open.
-  4. build: Identity._from_components checks the count again, then sorts (40C)
-All errors are ValueError subclasses:
+  2. for each pair of components (one from each side):
+     a. an EQUAL component on both sides                -> DuplicateComponentError
+        ("you combined the same thing twice": from_header("X") | from_header("X"),
+         Identity("t", f) | Identity("t", f))
+     b. otherwise the same NAME on both sides           -> DuplicateComponentNameError
+        (two different components share a name, so they would write the same key
+         part: Identity("t", f) | Identity("t", g); also refuses IP | IP.from_argument,
+         both named "ip")
+     Equal components always have equal names (40A), so a. is checked FIRST: with the
+     name check first, a. could never trigger. Revised: first decided name check
+     first, which left DuplicateComponentError unreachable; the order was swapped so
+     each error has its own meaning.
+  3. build: Identity._from_components checks the count again, then sorts (40C)
+All errors are ValueError subclasses (HeimdallValueError, 52):
   IdentityComponentCountError(component_names, maximum)  .component_names, .maximum
   DuplicateComponentNameError(name)                      .name
   DuplicateComponentError(first, second)                 .first, .second
@@ -3172,7 +3224,7 @@ In-place updates of a policy (same identity -> same keys, reinterpreted):
 ## DECISION 43: How does an endpoint join a budget, and must a budget be named?
 
 ```text
-Problem: the budget name is in the key (rl:{budget:<name>:...}, 6) and must be unique
+Problem: the budget name is in the key (rl:{budget[<name>]:...}, 6) and must be unique
   per limiter (6B). Open: does an endpoint refer to a budget by its object or by its
   name, and could the library assign the name itself?
 ```
@@ -3428,7 +3480,7 @@ DECIDED: B.
 
 ```text
   values: a mapping {Identity: value}, e.g. {IP: "1.2.3.4", USERNAME: "alice"}.
-  1. Find the PolicySet and the key scope (endpoint code or budget:<name>) through
+  1. Find the PolicySet and the key scope (endpoint code or budget[<name>]) through
      the registry.
   2. A policy is unlocked only if the values cover EVERY component of its identity:
      the key's hash covers all components together (33C), so without every value
@@ -3582,4 +3634,525 @@ DECIDED: B - default / override.
   its own policy, never cancel the limit-level decision.
   For shared limits it sits inside the Budget (the budget owns its policies), so every
   endpoint of the budget applies it alike - consistent with 26.
+```
+
+## DECISION 48: How is the hashed identity string encoded?
+
+```text
+Problem: every key ends its hash tag with ONE hash over the identity's resolved
+  string (9C, 33C). That string must be different for every different tuple of
+  values, or two callers share one counter and one lockout. The 33C format
+  kind[name]value joined by ":" is not exact: a value may contain text that looks
+  like the joiner plus the next component's prefix.
+
+  Example: identity from_header("X-A") | from_header("X-B")
+    P1 = request_based[header.x-a]     P2 = request_based[header.x-b]
+    Client 1: X-A = "a:request_based[header.x-b]b"   X-B = "c"
+    Client 2: X-A = "a"                              X-B = "b:request_based[header.x-b]c"
+    both  ->  request_based[header.x-a]a:request_based[header.x-b]b:request_based[header.x-b]c
+  Different value pairs, the same string, the same key. Joining loses where a value
+  ends; that is a property of the ENCODING, not of the identity the user built
+  (the same values from two requests SHOULD share a key - that is unaffected).
+  Severity: needs a composite whose parts are all client-controlled; then a client
+  could send the other's values directly anyway, so it is a correctness gap, not a
+  security hole.
+```
+
+### 48A: How each value is delimited
+
+```text
+Options:
+  A) Bare values joined by "," (no kind, no name)
+  B) kind[name]value joined by ":" (33C as first decided)
+  C) Brackets around the value: {kind}[name](value)
+  D) One length for the whole string
+  E) Escaping (e.g. a JSON list of [kind, name, value])
+  F) A length per value: kind[name]<length>:value
+
+Pros / Cons:
+  Bare values (A)   - IP and IP.from_argument (both named "ip") build the same keys:
+                      the kind is in neither the readable part nor the hash
+                    - ("a,b", "c") and ("a", "b,c") give the same string
+  kind[name] (B)    + separates kinds and components in practice
+                    - not exact (example above)
+  Brackets (C)      - a value can contain the closing marker itself ("){"), so the
+                      same collision returns:
+                      {request_based}[header.x-a](a){request_based}[header.x-b](b)...
+                      equals the string built from the other value split
+                    - any delimiter fails while values may contain any character;
+                      depth counting fails on unbalanced values ("a)")
+  Total length (D)  - the colliding strings are identical, so their total lengths are
+                      too: it only separates strings that already differ
+  Escaping (E)      + exact by construction (the delimiter inside a value is rewritten)
+                    - more text; hand-written escaping is easy to get subtly wrong
+  Length per value  + exact: reading from the left, the length says how many
+  (F)                 characters belong to the value, whatever they contain
+                    + a few characters more in the hash INPUT; the key keeps its fixed
+                      16 hex hash
+                    + the same framing network protocols use
+
+DECIDED: F - a length per value. (Where kind[name] goes - readable part or hash -
+  is 48B: kind[name] is readable, the hash holds only the values.)
+  One value:  <length>[<value>]
+              length = len(value) in characters (Python str), value = the converted
+              value (VALUE_CONVERTERS)
+  Several:    in key order (kind order, then name; 40C), joined by "|"
+  e.g.  5[alice]|7[1.2.3.4]
+        the two-header example:
+          28[a:request_based[header.x-b]b]|1[c]
+          1[a]|28[b:request_based[header.x-b]c]
+          -> different strings, different hashes
+  Hashed once (SHA-256, first 16 hex, 9C).
+
+  Decoding (why it is exact):
+    1. digits up to "[" are the length ("[" is never a digit, so a value starting
+       with digits - "1.2.3.4", "42" - cannot run into the length)
+    2. exactly that many characters after "[" are the value, whatever they contain
+       ("[", "]", "|", ":" are just counted characters): 3[a]b] -> "a]b"
+    3. the next character MUST be "]" - it sits at a computed position, so the
+       parser checks it rather than searching for it: a built-in end-of-value check
+    4. then "|" or the end
+  Boundary choices considered:
+    <length>:<value>     exact, one character less per value; but ":" also separates
+                         the key's sections, which is confusing wherever the string is
+                         shown (debug logs); no end-of-value check
+    {<length>}<value>    exact; one more character, no end check
+    <length>|<value>|... exact, but "7|1.2.3.4|5|alice" reads like four values - one
+                         character, two roles
+    <length>[<value>]    exact; the closing "]" is checked at its computed position;
+                         mirrors the readable part (r[ip] <-> 7[1.2.3.4]), so a debug
+                         line reads naturally; no ":"                           CHOSEN
+  Overhead: 1 character per value more than <length>:<value>; only in the hash INPUT,
+    which is never stored - the key keeps its fixed 16 hex hash.
+  Separator between values: "|". With a length on every value the separator plays no
+    part in correctness; "|" matches the readable part, where "|" separates
+    components.
+
+  The order of values is fixed by the sorted components, so the same values always
+  give the same string.
+  Uniqueness then holds:
+    - within one policy, between callers: the per-value length
+    - between policies of one scope: the kind and name in the readable part (IP vs
+      IP.from_argument: r[ip] vs a[ip]) plus PolicySet's key-signature check (42)
+    - between scopes: the scope part of the key
+    - left: SHA-256 truncated to 64 bits - negligible
+  Changes every key once; safe now (nothing has reached Redis).
+```
+
+### 48B: What goes in the readable part, and what in the hash?
+
+```text
+Problem: the readable part of the key holds the identity names (9D); the hash holds
+  what makes the key unique. Uniqueness only needs kinds, names and values to be
+  covered SOMEWHERE in the key - the question is which part carries what.
+  Readable names add nothing to uniqueness; they serve people, SCAN and monitoring.
+
+Options:
+  A) Names readable, kind[name] inside the hash
+       {ip|header.x-user : hash(request_based[header.x-user]5:alice:request_based[ip]7:1.2.3.4)}
+  B) Names readable, only kinds and values in the hash (names dropped from the hash)
+       {ip|header.x-user : hash(request_based[5:alice]:request_based[7:1.2.3.4])}
+  C) kind[name] readable, only the length-prefixed values in the hash
+       {request_based[header.x-user]|request_based[ip] : hash(5:alice:7:1.2.3.4)}
+  D) As C, with one-letter kind codes (r request_based, a argument_based,
+     m model_based, c custom)
+       {r[header.x-user]|r[ip] : hash(5:alice:7:1.2.3.4)}
+
+Pros / Cons:
+  Names + kind[name] in hash (A)
+            + the hash alone identifies identity AND values; uniqueness does not
+              depend on the readable part (a later layout change cannot weaken it)
+            + the shortest readable part
+            - IP and IP.from_argument look the same in Redis ("ip"); the kind is
+              only inside the hash
+            - SCAN cannot select by kind
+  Names, kind in hash only (B)
+            - several components share a kind (two headers are both request_based)
+              and may carry the same value: inside the hash only kind[name] binds a
+              value to its component; without the name the hash depends on the
+              readable part to be unique. No gain over A (the key length is the same).
+  kind[name] readable (C)
+            + the kind is visible: IP vs IP.from_argument can be told apart in Redis
+            + SCAN by kind (e.g. every argument_based[...] key)
+            + uniqueness holds: the readable part carries kinds and names (distinct
+              within a scope by PolicySet's key-signature check, 42), the hash over
+              length-prefixed values is exact between callers
+            - the hash is only unique TOGETHER with the readable part (reverses the
+              self-contained hash of A)
+            - longer keys: "request_based[...]" adds ~15 characters per component, in
+              every key of every caller
+  Short codes (D)
+            + all the pros of C at a small cost (2-3 characters per component)
+            - the codes need a legend (docs; the enum)
+
+DECIDED first: A (the name stays inside the hash, so the hash is self-contained).
+REVISED: D by default, C selectable per limiter.
+  Key:  <prefix>:<scope>:{<code>[<name>]|<code>[<name>]:<hash>}:<suffix>
+        rl:7e93fba0bc7a:{r[header.x-user]|r[ip]:<hash>}:60
+  Readable part: every component as <kind code>[<name>], in key order (40C), joined
+    by "|". Kind codes: r request_based, a argument_based, m model_based, c custom
+    (kept with IdentityComponentKind; a new kind needs a new, unused code).
+  Hash input: only the values, each as <length>[<value>], in the same order, joined
+    by "|" (48A); SHA-256, first 16 hex (9C).
+    rl:7e93fba0bc7a:{r[header.x-user]|r[ip]:<hash of "5[alice]|7[1.2.3.4]">}:60
+  Uniqueness: the readable part separates the policies of one scope (kinds + names;
+    PolicySet's key-signature check, 42); the hash separates callers (exact, 48A).
+    The hash is only unique together with the readable part - any later change to the
+    readable part must keep kinds and names in it.
+  RateLimiter(..., long_keys=False)
+    False (default) -> D: one-letter kind codes
+    True            -> C: full kind words (request_based[ip]) - longer keys, no legend
+    - one setting for the whole limiter, never per policy or endpoint: two layouts in
+      one limiter would split counters
+    - switching it changes EVERY key: all counters, lockouts and strikes restart (old
+      keys expire by their TTLs); every instance must use the same value - during a
+      rolling deploy old and new instances would count into different keys
+    - the docs recommend choosing once; development can use limiter.flush()
+```
+
+## DECISION 49: What does a decorator record about an endpoint?
+
+```text
+Problem: the decorators run at import, routes are only known at bind (19), and many
+  later steps need the same facts about a decorated endpoint: the stacking guard (6C),
+  bind, the request path, the outcome middleware, flush, unlock (45), the
+  unused-budget warning (44B). Loose attributes on the user's function would make
+  every step know which attributes exist for which kind of limit.
+
+Options:
+  A) Loose attributes on the function
+  B) One internal object per decorated function, two kinds with a common base
+
+Pros / Cons:
+  Loose (A)    - every reader knows the attribute set of both kinds; easy to drift
+  Object (B)   + one typed place to read from; the two kinds differ only in where
+                 policies, counting and scope come from
+               + validation happens once, at decoration (import)
+
+DECIDED: B - internal, not public (Decision 46 keeps endpoint limits object-free for
+  users). In limits.py:
+  _Route             one served (template, method): the full route template (checked
+                     by validate_endpoint_url) and one HTTP method, stored as a plain
+                     upper-case str and validated as an HTTP token (custom methods such
+                     as PURGE allowed); hashable, equal by (template, method)
+  _Limit (base)      function, qualname (module.qualname), owner ("endpoint
+                     '<qualname>'", the prefix of every error message), exempt,
+                     routes (a set of _Route), templates, freezed;
+                     add_route(template, method), freeze(), inject_self();
+                     abstract: scope, scope_value(route), policies, count,
+                     failure_statuses
+  _EndpointLimit     @limiter.rate_limit: its own PolicySet, count, failure_statuses
+                     (validate_failure_statuses); scope KeyScopes.ENDPOINT;
+                     scope_value(route) = the route's template, raw - only after
+                     checking the route is one of the limit's routes
+  _SharedLimit       @limiter.shared_rate_limit: a Budget object only (43A); policies,
+                     count, failure_statuses come from the budget; scope
+                     KeyScopes.BUDGET; scope_value(route) = budget[<name>] for every
+                     route
+  exempt: None, False or a callable (47C); True -> TypeError ("would switch the limit
+  off; remove the decorator instead"); anything else -> TypeError.
+  Default identity equality (no custom __eq__ / __hash__): "this exact limit".
+
+  Function <-> routes is many-to-many:
+    - one function can serve several templates (stacked route decorators,
+      include_router under two prefixes) and several methods per template; one limit
+      holds all of them as _Route objects
+    - an endpoint limit counts SEPARATELY per template (the scope value is the
+      template, hashed by keys.py - 19); sharing across paths is what a Budget is for
+    - hashing happens only in keys.py; the limit hands over the raw scope value
+
+  Tagging (replaces an id-based registry):
+    - inject_self() sets the limit itself on the function as the attribute
+      LimitContants.ENDPOITNT_METHOD_TAG_NAME ("__heimdall_limit__"); bind finds a
+      route's limit with getattr(route.endpoint, tag)
+    - called by the decorator once the limit is fully built, so a limit that fails
+      validation never leaves a tag; the tag must end on the function FastAPI
+      registers (the decorator's wrapper)
+    - stacking guard (6C): the function already tagged by ANOTHER limit -> ValueError
+      ("already has a rate limit; an endpoint can have only one @rate_limit or
+      @shared_rate_limit decorator"); tagging the same limit again is harmless
+    - after freeze -> RuntimeError ("cannot tag the endpoint after bind")
+    - Rejected: a module-level registry with per-instance ids - it mixed limiters and
+      apps (6B / 44 put the registry on the limiter), grew across tests, needed locks
+      and custom equality; the attribute itself is the link
+
+  bind (build step 11):
+    - walks app.routes in order; for each route whose endpoint carries a tag, adds one
+      _Route per method (Starlette adds HEAD to every GET route; both share the limit)
+    - shadowed duplicates: a (template, method) already added by an EARLIER route is
+      skipped - Starlette answers with the first match, the later function never runs;
+      warning, or error with strict=True
+    - then freeze() on every limit: no routes -> UnboundEndpointError (a
+      HeimdallRuntimeError, 52); add_route after freeze -> RuntimeError ("routes
+      cannot be added after bind")
+    - bind(app, strict=False): unbound limits are logged as warnings (an unbound
+      function is not reachable, so not a security gap - and legitimate for
+      conditional routes, one limiter shared by two apps, partial test apps);
+      strict=True collects every unbound endpoint and raises once listing them all
+    - strict lives on bind, not on the limiter: one limiter shared by two apps can be
+      strict for one and lenient for the other
+    - logger_name=False (51) also silences these warnings - use strict=True to catch
+      them anyway
+```
+
+## DECISION 50: What does keys.py receive from the limiter?
+
+```text
+Problem: keys.py is the glue between the Python side and Redis. It needs a few
+  limiter-wide settings, but importing the limiter would make keys.py and limiter.py
+  import each other, and every key test would need a full limiter.
+
+Options:
+  A) Pass the limiter object
+  B) Pass loose values (prefix, long_keys, ...) to every function
+  C) One small frozen settings object, created by the limiter
+
+Pros / Cons:
+  Limiter (A)   - circular import; key tests need Redis and a whole limiter
+  Loose (B)     - every signature grows with each new setting
+  Settings (C)  + keys.py stays independent; tests build one in a line
+                + one object for everything the keys need
+
+DECIDED: C - KeySettings, in settings.py (no limiter import):
+  KeySettings(prefix="rl", long_keys=False, hash_value=True)
+    prefix      the key prefix; check_name (no ":", "{", "}" can reach the key)
+    long_keys   48B: False -> one-letter kind codes (r[ip]); True -> full kind words
+    hash_value  True (default) -> the identity values are hashed (9C, 48A)
+                False -> the values go into the key unhashed, so they can be read in
+                Redis while debugging resolvers
+    use_code    property: not long_keys
+  KeySettings holds Redis / key settings only; logging has its own settings (51).
+  Every field changes the keys: one setting per limiter, the same on every instance;
+  switching restarts all counters and lockouts (as long_keys, 48B).
+  hash_value=False - OPEN before it is built: a raw value can contain the key's own
+    structure characters ("{", "}", ":", "|", "["), so the unhashed form needs an
+    encoding (e.g. percent-encoding) to keep keys readable and the hash tag intact;
+    keys grow with the values; values (tokens, emails) become visible in Redis.
+  keys.py builds every key of a request from (settings, limit, route template, ctx):
+  scope from the limit (49), key part from policy.identity_key_name(settings.use_code),
+  the value part per request, suffixes in builder order (_PoliyKeyOrders).
+```
+
+## DECISION 51: How does the library log?
+
+```text
+Problem: the library has things to report (resolved values and keys while debugging,
+  unused budgets (44B), Redis failures with FAIL_OPEN). Apps use different logging
+  tools (stdlib logging, structlog, loguru, OpenTelemetry, cloud loggers) and must
+  decide where logs go, their format and level.
+
+Options:
+  A) Configure logging in the library (handlers, format)
+  B) Log through a stdlib logger; the app configures it
+  C) B, plus the app may name the logger or switch logging off
+
+Pros / Cons:
+  Configure (A)  - fights the app's own setup; the library convention is never to
+  Stdlib (B)     + every tool plugs into stdlib logging (structlog's stdlib
+                   integration, loguru's InterceptHandler, OTel / Sentry handlers)
+                 + the log level is the switch for debug output: no library flag
+  Named / off (C)+ the app can route the library's logs under its own logger
+                   (e.g. "myapp.ratelimit" inherits the app's handlers and level)
+
+DECIDED: C - LogSettings, in settings.py:
+  LogSettings(logger_name=None, log_values=False)
+    logger_name  None   -> logging.getLogger("fastapi_heimdall") (LogConstants)
+                 False  -> logging off: an internal no-op logger (_NoOpLogger) - no
+                           global logging state is touched (stdlib loggers are global
+                           and shared by name, so a disabled one could affect the app)
+                 "name" -> logging.getLogger("name")
+                 True / non-str -> TypeError; "" -> ValueError (getLogger("") is the
+                 ROOT logger; pass "root" to use it on purpose)
+    log_values   False (default): log lines never contain resolved identity values
+                 (they can be tokens, emails, API keys); True: values are logged at
+                 DEBUG, in the form chosen by log_hash_values
+    log_hash_values  None (default) / True / False - only meaningful with
+                 log_values=True:
+                   log_values=False, None        -> no values
+                   log_values=False, True/False  -> ValueError ("has no effect unless
+                     log_values=True") - a flag set explicitly without effect fails
+                     instead of being silently ignored; None is what tells "not set"
+                     apart from a chosen value
+                   log_values=True, True         -> values logged HASHED (the same
+                     16 hex as in the Redis key: log lines can be matched to keys)
+                   log_values=True, False        -> values logged RAW (debugging
+                     resolvers)
+                   log_values=True, None         -> ValueError: the form must be
+                     chosen explicitly - no default between hashed and raw, so
+                     turning value logging on is always a conscious choice of what
+                     the logs will contain
+                 Options considered: a three-mode enum (NONE / HASHED / RAW); two
+                 bools with the second silently ignored; two bools with None + error
+                 (CHOSEN: mirrors KeySettings.hash_value, no silent misconfiguration)
+                 Note: a hash is not anonymous for guessable values (IPs, emails can
+                 be recovered by trying candidates) - HASHED hides values from casual
+                 readers only, exactly like the Redis keys themselves.
+    use_hash_values / use_raw_values   properties: what the log lines will contain
+                 (both False when log_values is False)
+    logger       built once from logger_name (not passed by the user)
+    enabled      property: logger_name is not False
+  The default logger gets a logging.NullHandler once (library convention): nothing
+  prints unless the app configures logging. The library never adds handlers, levels
+  or formats.
+  Every log call is ONE finished string (an f-string) through debug / info / warning /
+  error only - no %-arguments, no extra=, no exception() / log() / isEnabledFor():
+  stdlib formats with %, loguru with {}, structlog prefers keywords; a finished
+  string works the same everywhere.
+  Levels: DEBUG resolved keys (values only with log_values=True); WARNING unused
+  budgets (44B), Redis failures with FAIL_OPEN; ERROR real failures.
+  logger_name=False also silences warnings - documented.
+  KeySettings.hash_value and LogSettings.log_values are independent: values can be
+  raw in Redis but not in logs, or the other way round.
+  Later: RateLimiter(logger=...) may also take a logger OBJECT satisfying the
+  LoggerLike protocol (debug / info / warning / error); a str keeps meaning
+  logging.getLogger(name).
+```
+
+## DECISION 52: How can an app tell the library's errors from its own?
+
+```text
+Problem: the library raised plain TypeError / ValueError / RuntimeError in many places
+  (about 90) next to its own error classes. An app catching RuntimeError around its
+  startup or request code cannot tell whether an error came from the rate limiter or
+  from its own business logic, and there is no single way to catch "anything from
+  fastapi-heimdall".
+
+Options:
+  A) Custom classes only for runtime errors (HeimdallRuntimeError)
+  B) One root for EVERY library error, with category classes for the built-ins
+  C) B, converting the plain raises gradually
+
+Pros / Cons:
+  Runtime only (A)  + small change
+                    - except HeimdallError would miss the library's TypeError /
+                      ValueError, so users could not rely on it
+  Root for all (B)  + except HeimdallError means exactly "anything from this library"
+                    + still caught by except TypeError / ValueError / RuntimeError
+                      (multiple inheritance), so existing handlers keep working
+                    - touches every raise once (mechanical)
+  Gradual (C)       - the root is incomplete until every file is converted
+
+DECIDED: B (the same pattern as requests.RequestException, httpx.HTTPError,
+  sqlalchemy.exc.SQLAlchemyError).
+  errors.py:
+    class HeimdallError(Exception)
+    class HeimdallTypeError(HeimdallError, TypeError)
+    class HeimdallValueError(HeimdallError, ValueError)
+    class HeimdallRuntimeError(HeimdallError, RuntimeError)
+  Rules:
+    - every error class in errors.py subclasses HeimdallError, through the category
+      that matches its built-in: the ValueError-like errors (DuplicateWindowError,
+      IdentityKeyClashError, InvalidFailureStatusError, ...) -> HeimdallValueError;
+      UnboundEndpointError -> HeimdallRuntimeError; MissingIdentity,
+      IdentityResolverError, InvalidIdentityResolverError -> HeimdallError
+    - a plain check in library code raises HeimdallTypeError / HeimdallValueError /
+      HeimdallRuntimeError, never the bare built-in
+    - a specific error worth catching on its own gets its own class (as
+      UnboundEndpointError, caught by bind for strict mode)
+    - NotImplementedError stays a built-in (a programming placeholder, not a library
+      error); except clauses are unaffected
+  Configuration errors (raised at import / decoration) are developer mistakes fixed in
+  code; runtime errors (bind, later Redis failures and RateLimited) are the ones apps
+  catch - both share the root.
+```
+
+## DECISION 53: How do users import the library?
+
+```text
+Problem: the public classes live in many modules and two subpackages. Users need a
+  predictable import path for each name, and the library needs to be free to move
+  internal code without breaking user imports.
+
+Options:
+  A) Flat: everything from the root   - from fastapi_heimdall import Policy, IP, Lockout
+  B) By namespace                     - from fastapi_heimdall.actions import Lockout
+  C) Both
+
+Pros / Cons:
+  Flat (A)       + one place to remember (as FastAPI, Pydantic)
+                 - the root grows with every feature; unrelated names side by side
+  Namespace (B)  + related names grouped (all actions together, all errors together)
+                 + each namespace is small and self-explanatory
+                 - users import from several modules
+  Both (C)       - two paths per name; docs, reprs and user code drift between them
+
+DECIDED: B - one documented path per public name.
+  fastapi_heimdall.actions    Reject, Lockout, RandomLockout, EscalatingLockout,
+                              LinearLockoutMode, ExponentialLockoutMode (+ the base
+                              classes and type aliases, kept public for type hints:
+                              Action, LockoutAction, EscalatingLockoutMode,
+                              LockoutMode, OnLimitExceeded)
+  fastapi_heimdall.identity   Identity, IP, IdentityContext
+  fastapi_heimdall.rules      Rule, MinuteRule, HourRule, DayRule, Window
+                              (Window re-exported: it belongs with the rules)
+  fastapi_heimdall.policy     Policy, OnCacheFailure (re-exported: a Policy option)
+  fastapi_heimdall.budget     Budget, CountMode (re-exported: a Budget option)
+  fastapi_heimdall.settings   KeySettings, LogSettings, LoggerLike
+  fastapi_heimdall.errors     every error class (HeimdallError root, 52)
+  fastapi_heimdall (root)     RateLimiter only, once limiter.py exists; empty until then
+  Rules:
+    - every namespace declares its public names in __all__; internal modules (keys,
+      limits, utils, contants, enums, policy_set, statuses, windows) have none and
+      are not part of the public API
+    - __module__ of a re-exported class matches its namespace (52's sibling rule:
+      fastapi_heimdall.identity.Identity, fastapi_heimdall.actions.Lockout), so
+      reprs and tracebacks show the documented path
+    - library code never imports from the root package (it would import everything
+      and create import cycles); it always imports from the defining module
+    - imports inside the library follow PEP 8 groups (standard library, third
+      party, fastapi_heimdall), absolute only
+```
+
+## DECISION 54: Must the limiter always use Redis?
+
+```text
+Problem: the design was Redis-only (20A: RateLimiter(redis=...)). That forces a Redis
+  server on small single-process apps and on every test of the decorator, bind and the
+  401 / 429 handling. A dedicated key-value store is also planned for later.
+
+Options:
+  A) Redis only (as before)
+  B) A Storage interface; v1 ships RedisStorage and InMemoryStorage; others later
+  C) The interface now, Redis only in v1
+
+Pros / Cons:
+  Redis only (A)   + one implementation
+                   - tests need Redis; no option for small apps
+  Storage (B)      + tests of everything above storage run without Redis
+                   + small single-process apps work out of the box
+                   + the planned key-value store (or any other) plugs in later
+                   - two implementations of the same logic that must behave
+                     identically: one shared behaviour test suite runs against both
+  Interface (C)    - no Redis-free testing in v1
+
+DECIDED: B.
+  RateLimiter(storage=RedisStorage(<async Redis client>), ...)
+  RateLimiter(storage=InMemoryStorage(), ...)
+  Name: "storage" (a backend that stores counters), not "memory" - InMemoryStorage
+  is one kind of storage.
+
+  The interface is HIGH-LEVEL. A check must be atomic (read the counters, decide,
+  write - no other request in between, Decision 2). Redis does that with the Lua
+  script, memory with a lock. Low-level get / set would let a caller combine them
+  and lose atomicity, so each operation is complete and atomic inside the backend:
+    class Storage(Protocol):
+        async def check_and_record(request_keys, policies, request_id) -> Decision
+              # the atomic check-then-write; allowed / rejected + retry_after
+        async def refund(request_keys, request_id) -> None        # count=FAILURES (24)
+        async def reset(request_keys) -> None                     # reset_on_success
+        async def unlock(keys) -> None                            # Decision 45
+        async def flush(prefix) -> None                           # development
+  (exact signatures: when the storage layer is built)
+  The key strings of KeySettings / keys.py stay the same for every backend (the
+  in-memory backend uses them as dict keys).
+  OnCacheFailure (fail open / closed) applies to any backend that can fail.
+
+  InMemoryStorage - for development, tests and single-process apps. Documented:
+    - counters live in ONE process: with several workers (uvicorn --workers 4) each
+      has its own counters, so the effective limit is multiplied
+    - everything (counters, lockouts) is lost on restart
+  Build order: the interface and InMemoryStorage come with the non-Redis core (they
+  make the decorator, exempt, bind, 401 and 429 testable); RedisStorage (keys.py, the
+  Lua script, scripts.py) comes last.
+  Redis 7.4+ is needed for RedisStorage only.
 ```

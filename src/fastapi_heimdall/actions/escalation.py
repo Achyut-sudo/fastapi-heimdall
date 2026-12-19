@@ -5,6 +5,8 @@ from typing import ClassVar
 from fastapi_heimdall.actions.actions import LockoutAction, _check_report, _check_seconds, _system_random
 from fastapi_heimdall.contants import EscalatingLockoutActionConstants
 from fastapi_heimdall.utils import is_number
+from fastapi_heimdall.errors import HeimdallTypeError
+from fastapi_heimdall.errors import HeimdallValueError
 
 class EscalatingLockoutMode(ABC) :
 
@@ -19,9 +21,9 @@ class EscalatingLockoutMode(ABC) :
     def __validate_init_value(value,attr_name, limit ) :
 
         if not is_number(value) : 
-            raise TypeError(f"{attr_name} must be an int or float")
+            raise HeimdallTypeError(f"{attr_name} must be an int or float")
         if value <= limit:
-            raise ValueError(f"{attr_name} must be > {limit}") 
+            raise HeimdallValueError(f"{attr_name} must be > {limit}") 
 
     @property
     def value(self) :
@@ -35,7 +37,7 @@ class LinearLockoutMode(EscalatingLockoutMode) :
 
     def __init__(self,step) :
         if type(step) is not int :
-            raise TypeError(f"step must be an int, got {type(step).__name__}")
+            raise HeimdallTypeError(f"step must be an int, got {type(step).__name__}")
         super().__init__(step,"step", 0)
 
     def next_value(self, prev_value, crnt_strike):
@@ -71,16 +73,16 @@ class EscalatingLockout(LockoutAction):
         _check_seconds("max",self.max)
         _check_seconds("reset_after", self.reset_after)
         if self.max < self.base :
-            raise ValueError("max must be  >= base")
+            raise HeimdallValueError("max must be  >= base")
         _check_report(self.report_retry_after)
         if not isinstance(self.mode,EscalatingLockoutMode) :
-            raise TypeError(f"mode must be of type {EscalatingLockoutMode}")
+            raise HeimdallTypeError(f"mode must be of type {EscalatingLockoutMode}")
 
         if not isinstance(self.max_jitter,float) :
-            raise TypeError("max_jitter must be a float")
+            raise HeimdallTypeError("max_jitter must be a float")
 
         if not (0 <= self.max_jitter <= EscalatingLockoutActionConstants.MAX_JITTER_VALUE) :
-            raise ValueError(f"max_jitter must be betqeen {[0, EscalatingLockoutActionConstants.MAX_JITTER_VALUE]}")
+            raise HeimdallValueError(f"max_jitter must be betqeen {[0, EscalatingLockoutActionConstants.MAX_JITTER_VALUE]}")
 
         crnt = self.base
         steps = [self.base]
@@ -98,7 +100,7 @@ class EscalatingLockout(LockoutAction):
             step_count += 1
 
             if step_count > EscalatingLockoutActionConstants.STEPS_LIMIT :
-                raise ValueError(f"provided config produces lock steps more the allowed {EscalatingLockoutActionConstants.STEPS_LIMIT}")
+                raise HeimdallValueError(f"provided config produces lock steps more the allowed {EscalatingLockoutActionConstants.STEPS_LIMIT}")
             steps.append(min(round(crnt), self.max))
 
         object.__setattr__(self, "_base_steps_list", tuple(steps))

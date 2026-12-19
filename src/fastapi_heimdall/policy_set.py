@@ -10,6 +10,7 @@ from fastapi_heimdall.errors import IdentityKeyClashError
 from fastapi_heimdall.errors import PolicyCountError
 from fastapi_heimdall.identity import Identity
 from fastapi_heimdall.policy import Policy
+from fastapi_heimdall.errors import HeimdallTypeError
 
 
 class PolicySet(tuple) :
@@ -26,7 +27,7 @@ class PolicySet(tuple) :
 
         for policy in policies :
             if not isinstance( policy , Policy) :
-                raise TypeError(f"every item of a policy set must be a Policy, got {type(policy).__name__}")
+                raise HeimdallTypeError(f"every item of a policy set must be a Policy, got {type(policy).__name__}")
         
         for i in range(len(policies)) :
 

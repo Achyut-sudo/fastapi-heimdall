@@ -22,3 +22,17 @@ __all__ = [
     "RandomLockout",
     "Reject",
 ]
+
+for _public in (
+    Action,
+    EscalatingLockout,
+    EscalatingLockoutMode,
+    ExponentialLockoutMode,
+    LinearLockoutMode,
+    Lockout,
+    LockoutAction,
+    RandomLockout,
+    Reject,
+) :
+    _public.__module__ = __name__
+del _public

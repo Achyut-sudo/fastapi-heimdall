@@ -8,18 +8,20 @@ from fastapi_heimdall.contants import ActionConstants
 from fastapi_heimdall.contants import LockoutActionContants
 from fastapi_heimdall.contants import RandomLockoutActionConstants
 from fastapi_heimdall.contants import RejectActionConstants
+from fastapi_heimdall.errors import HeimdallTypeError
+from fastapi_heimdall.errors import HeimdallValueError
 
 _system_random = random.SystemRandom()
 
 def _check_seconds(name: str, value: object) -> None:
     if type(value) is not int or value < 1:
-        raise ValueError(f"{name} must be a positive int, got {value!r}")
+        raise HeimdallValueError(f"{name} must be a positive int, got {value!r}")
 
 
 def _check_report(value: object) -> None:
 
     if type(value) is not bool:
-        raise TypeError(f"report_retry_after must be a bool, got {value!r}")
+        raise HeimdallTypeError(f"report_retry_after must be a bool, got {value!r}")
 
 class Action(ABC) :
 
@@ -94,7 +96,7 @@ class RandomLockout(LockoutAction):
         _check_seconds("RandomLockout min", self.min)
         _check_seconds("RandomLockout max", self.max)
         if self.min > self.max:
-            raise ValueError(f"RandomLockout min ({self.min}) must be <= max ({self.max})")
+            raise HeimdallValueError(f"RandomLockout min ({self.min}) must be <= max ({self.max})")
         _check_report(self.report_retry_after)
 
     def durations(self) -> list[int]:

@@ -20,6 +20,8 @@ from fastapi_heimdall.identity.resolvers import (
     _model_field,
     _valid_ip,
 )
+from fastapi_heimdall.errors import HeimdallTypeError
+from fastapi_heimdall.errors import HeimdallValueError
 
 class Identity:
     __slots__ = ("_components",)
@@ -112,15 +114,15 @@ class Identity:
 
             case _ :
 
-                raise ValueError("Invalid structure  can not resolve the component type")
+                raise HeimdallValueError("Invalid structure  can not resolve the component type")
                 
 
         return Identity._from_components((component,))
 
     @property
     def name(self) -> str:
-        return "|".join(c.name for c in self._components)
-
+        return IdentityConstants.COMPONENT_JOINER.join(c.name for c in self._components)
+    
     @property
     def components(self) -> tuple[_IdentityComponent] :
         return self._components
@@ -160,16 +162,19 @@ class Identity:
     def kind_name_pairs(self, kind_as_order : bool = True) -> tuple[tuple[IdentityComponentKind | int ,str], ...] :
 
         if not isinstance(kind_as_order,bool) :
-            raise TypeError("Argument 'kind_as_order' must be bool ")
+            raise HeimdallTypeError("Argument 'kind_as_order' must be bool ")
 
         if kind_as_order :
             return tuple((c.kind.order, c.name) for c in self._components)
     
         return tuple((c.kind,c.name) for c in self._components)
 
+    def key_name(self,use_code : bool) -> str :
+        return IdentityConstants.COMPONENT_JOINER.join(c.key_name(use_code) for c in self._components)
+
     def resolve(self, ctx: IdentityContext) -> str:
         return IdentityConstants.COMPONENT_JOINER.join(c.resolve(ctx) for c in self._components)
-
+        
     def check_signature(self, signature: inspect.Signature, endpoint_name: str) -> None:
         for c in self._components:
             if isinstance(c, _EndpointArgumentComponent):
@@ -194,11 +199,11 @@ class Identity:
                 if self_component != other_component and self_component.name != other_component.name :
                     continue 
 
-                if self_component.name == other_component.name : 
-                    raise DuplicateComponentNameError(self_component.name)
+                if self_component == other_component :
+                    raise DuplicateComponentError(self_component, other_component)
+ 
+                raise DuplicateComponentNameError(self_component.name)
 
-                raise DuplicateComponentError(self_component, other_component)
-            
         return Identity._from_components(self._components + other._components)
 
     def __eq__(self, other: object) -> bool:
@@ -260,7 +265,7 @@ class Identity:
         claimed: bool = True,
     ) -> "Identity":
         if not isinstance(model, type):
-            raise TypeError(f"model must be a pydantic model class, got {model!r}")
+            raise HeimdallTypeError(f"model must be a pydantic model class, got {model!r}")
         return cls._helper(
             f"model.{model.__name__}.{field_name}",
             lambda ctx: _model_field(ctx, model, field_name),
@@ -279,7 +284,7 @@ class Identity:
         elif normalized == "basic":
             resolver = _basic_username
         else:
-            raise ValueError(f"from_authorization supports 'Bearer' and 'Basic', got {scheme!r}")
+            raise HeimdallValueError(f"from_authorization supports 'Bearer' and 'Basic', got {scheme!r}")
         return cls._helper(
             f"authorization.{normalized}",
             resolver,

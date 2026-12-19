@@ -11,9 +11,16 @@ from fastapi_heimdall.errors import DuplicateWindowError
 from fastapi_heimdall.errors import RuleCountError
 from fastapi_heimdall.errors import SharedIdentityResetError
 from fastapi_heimdall.identity import Identity
+from fastapi_heimdall.identity import IdentityContext
 from fastapi_heimdall.rules import Rule
 from fastapi_heimdall.utils import check_name
 from fastapi_heimdall.windows import Window
+from fastapi_heimdall.errors import HeimdallTypeError
+
+__all__ = [
+    "OnCacheFailure",
+    "Policy",
+]
 
 
 
@@ -31,7 +38,7 @@ class Policy :
         name : str | None = None 
     ) :
         if not isinstance(key_by, Identity) :
-            raise TypeError(f"policy key_by must be an Identity, got {type(key_by).__name__}")
+            raise HeimdallTypeError(f"policy key_by must be an Identity, got {type(key_by).__name__}")
 
         self.__key_by = key_by
 
@@ -61,7 +68,7 @@ class Policy :
         for rule in rules :
 
             if not isinstance(rule,Rule) :
-                raise TypeError(f"policy {self.__name!r}: every rule must be a Rule, got {type(rule).__name__}")
+                raise HeimdallTypeError(f"policy {self.__name!r}: every rule must be a Rule, got {type(rule).__name__}")
                 
 
             existing = validated_rules.get(rule.window,None) 
@@ -81,19 +88,19 @@ class Policy :
     def __post_init__(self) :
 
         if not isinstance(self.__on_limit_exceeded,Action) :
-            raise TypeError(
+            raise HeimdallTypeError(
                 f"policy {self.__name!r}: on_limit_exceeded must be Reject, Lockout, RandomLockout "
                 f"or EscalatingLockout, got {type(self.__on_limit_exceeded).__name__}"
             )
 
         if not isinstance(self.__on_cache_failure,OnCacheFailure) :
-            raise TypeError(
+            raise HeimdallTypeError(
                 f"policy {self.__name!r}: on_cache_failure must be an OnCacheFailure, "
                 f"got {self.__on_cache_failure!r}"
             )
 
         if not isinstance(self.__reset_on_success, bool ) :
-            raise TypeError(f"policy {self.__name!r}: reset_on_success must be a bool, got {self.__reset_on_success!r}")
+            raise HeimdallTypeError(f"policy {self.__name!r}: reset_on_success must be a bool, got {self.__reset_on_success!r}")
 
 
         if self.__key_by.shared :
@@ -148,3 +155,37 @@ class Policy :
     @property
     def key_orders(self) -> tuple[tuple[int,str], ...] :
         return self.__key_by.kind_name_pairs(True)
+
+    def identity_key_name(self,use_code : bool) :
+        return self.__key_by.key_name(use_code)
+
+    @property
+    def minute_rule(self) :
+        return self.get_rule(Window.MINUTE)
+
+    @property
+    def hour_rule(self) :
+        return self.get_rule(Window.HOUR)
+
+    @property
+    def day_rule(self) :
+        return self.get_rule(Window.DAY)
+
+    def resolve(self, ctx: IdentityContext) :
+
+        if not isinstance(ctx,IdentityContext) :
+            raise HeimdallTypeError(f"policy {self.__name!r}: resolve needs an IdentityContext, got {type(ctx).__name__}")
+        return self.__key_by.resolve(ctx)
+
+    
+    def get_rule(self, window : Window) :
+
+        if not isinstance(window,Window) :
+            raise HeimdallTypeError(
+                f"policy {self.__name!r}: get_rule needs a Window (Window.MINUTE, Window.HOUR or Window.DAY), "
+                f"got {window!r}"
+            )
+
+        return self.__rules.get(window,None)
+
+

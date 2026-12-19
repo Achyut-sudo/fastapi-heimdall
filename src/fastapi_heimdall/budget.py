@@ -5,6 +5,12 @@ from fastapi_heimdall.policy import Policy
 from fastapi_heimdall.policy_set import PolicySet
 from fastapi_heimdall.statuses import validate_failure_statuses
 from fastapi_heimdall.utils import check_name
+from fastapi_heimdall.errors import HeimdallTypeError
+
+__all__ = [
+    "Budget",
+    "CountMode",
+]
 
 
 class Budget :
@@ -22,7 +28,7 @@ class Budget :
         self.__policies = PolicySet(*policies)
 
         if not isinstance(count, CountMode) :
-            raise TypeError(f"budget {name!r}: count must be a CountMode, got {count!r}")
+            raise HeimdallTypeError(f"budget {name!r}: count must be a CountMode, got {count!r}")
 
         self.__count = count
         self.__failure_statuses = validate_failure_statuses(failure_statuses, count, f"budget {name!r}")

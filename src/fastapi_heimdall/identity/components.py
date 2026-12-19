@@ -9,6 +9,8 @@ from fastapi_heimdall.enums import IdentityComponentKind
 from fastapi_heimdall.errors import IdentityResolverError, InvalidIdentityResolverError, MissingIdentity
 from fastapi_heimdall.identity.context import IdentityContext, Resolver, ResolverValue
 from fastapi_heimdall.utils import check_name
+from fastapi_heimdall.errors import HeimdallTypeError
+from fastapi_heimdall.errors import HeimdallValueError
 
 
 dataclass_config = dataclass(frozen=True, slots=True ,eq=False)
@@ -33,19 +35,33 @@ class _IdentityComponent(ABC) :
     def error_name(self) -> str :
         return self.name
 
+    
+    def key_name(self, use_code: bool = False) :
+
+        if not isinstance(use_code , bool) :
+            raise HeimdallTypeError(f"use_code must be bool, got {use_code}")
+
+        return IdentityConstants.COMPONENT_NAME_PATTERN.format(
+            kind = self.kind.code if use_code else self.kind,
+            name = self.name,
+        )
+    
     def resolve(self, ctx: IdentityContext) -> str:
         try:
-            value = self.resolver(ctx)
+            raw_value = self.resolver(ctx)
         except MissingIdentity:
             raise
         except Exception as exc:
             raise IdentityResolverError(self.error_name, repr(exc)) from exc
 
-        return IdentityConstants.COMPONENT_RESOLVED_VALUE_PATTERN.format(
-            kind = self.kind,
-            name = self.name,
-            value = self._to_str(value)
+        value = self._to_str(raw_value)
+
+        return IdentityConstants.COMPONENT_VALUE_PATTERN.format(
+            length = len(value),
+            value=value 
         )
+
+
 
     def _to_str(self, value: ResolverValue | None) -> str:
         if value is None:
@@ -64,7 +80,7 @@ class _IdentityComponent(ABC) :
     @staticmethod
     def _check_flag(flag: str, value: object) -> None:
         if type(value) is not bool:
-            raise TypeError(f"{flag} must be a bool, got {value!r}")
+            raise HeimdallTypeError(f"{flag} must be a bool, got {value!r}")
 
     @staticmethod
     def _verify_resolver(resolver: object) -> None:
@@ -133,9 +149,9 @@ class _ArgumentIdentityComponent(_EndpointArgumentComponent) :
     def __post_init__(self) :
         super().__post_init__()
         if type(self.argument) is not str :
-            raise TypeError(f"argument must be a str, got {type(self.argument).__name__}")
+            raise HeimdallTypeError(f"argument must be a str, got {type(self.argument).__name__}")
         if not self.argument.isidentifier() :
-            raise ValueError(f"argument must be a Python parameter name, got {self.argument!r}")
+            raise HeimdallValueError(f"argument must be a Python parameter name, got {self.argument!r}")
         if self.argument_type is not None :
             _check_value_type("argument_type", self.argument_type)
 
@@ -146,13 +162,13 @@ class _ArgumentIdentityComponent(_EndpointArgumentComponent) :
     def check_signature(self, signature: inspect.Signature, endpoint_name: str, identity_name: str) -> None :
         parameter = signature.parameters.get(self.argument)
         if parameter is None :
-            raise ValueError(
+            raise HeimdallValueError(
                 f"identity {identity_name!r} reads argument {self.argument!r}, "
                 f"but endpoint {endpoint_name!r} has no such parameter"
             )
         if parameter.annotation is inspect.Parameter.empty :
             if self.argument_type is not None :
-                raise ValueError(
+                raise HeimdallValueError(
                     f"identity {identity_name!r} expects argument {self.argument!r} of type "
                     f"{self.argument_type.__name__}, but endpoint {endpoint_name!r} does not "
                     f"annotate it"
@@ -160,13 +176,13 @@ class _ArgumentIdentityComponent(_EndpointArgumentComponent) :
             return
         annotation = _unwrap_annotation(parameter.annotation)
         if not _is_supported_type(annotation) :
-            raise ValueError(
+            raise HeimdallValueError(
                 f"identity {identity_name!r} reads argument {self.argument!r}, but endpoint "
                 f"{endpoint_name!r} declares it as {parameter.annotation!r}, which is not a "
                 f"supported identity value type"
             )
         if self.argument_type is not None and annotation is not self.argument_type :
-            raise ValueError(
+            raise HeimdallValueError(
                 f"identity {identity_name!r} expects argument {self.argument!r} of type "
                 f"{self.argument_type.__name__}, but endpoint {endpoint_name!r} declares "
                 f"{parameter.annotation!r}"
@@ -185,21 +201,21 @@ class _ModelIdentityComponent(_EndpointArgumentComponent) :
     def __post_init__(self) :
         super().__post_init__()
         if not isinstance(self.source_model, type) or not isinstance(getattr(self.source_model, "model_fields", None), dict) :
-            raise TypeError(f"source_model must be a pydantic model class, got {self.source_model!r}")
+            raise HeimdallTypeError(f"source_model must be a pydantic model class, got {self.source_model!r}")
         if type(self.field) is not str :
-            raise TypeError(f"field must be a str, got {type(self.field).__name__}")
+            raise HeimdallTypeError(f"field must be a str, got {type(self.field).__name__}")
         if self.field not in self.source_model.model_fields :
-            raise ValueError(f"{self.source_model.__name__} has no field {self.field!r}")
+            raise HeimdallValueError(f"{self.source_model.__name__} has no field {self.field!r}")
         declared = _unwrap_annotation(self.source_model.model_fields[self.field].annotation)
         if not _is_supported_type(declared) :
-            raise ValueError(
+            raise HeimdallValueError(
                 f"{self.source_model.__name__}.{self.field} is declared as {declared!r}, "
                 f"which is not a supported identity value type"
             )
         if self.field_type is not None :
             _check_value_type("field_type", self.field_type)
             if declared is not self.field_type :
-                raise ValueError(
+                raise HeimdallValueError(
                     f"{self.source_model.__name__}.{self.field} is declared as {declared!r}, "
                     f"not {self.field_type.__name__}"
                 )
@@ -215,12 +231,12 @@ class _ModelIdentityComponent(_EndpointArgumentComponent) :
             if _unwrap_annotation(parameter.annotation) is self.source_model
         ]
         if not matches :
-            raise ValueError(
+            raise HeimdallValueError(
                 f"identity {identity_name!r} reads a {self.source_model.__name__} argument, "
                 f"but endpoint {endpoint_name!r} has no parameter of that type"
             )
         if len(matches) > 1 :
-            raise ValueError(
+            raise HeimdallValueError(
                 f"identity {identity_name!r} reads a {self.source_model.__name__} argument, "
                 f"but endpoint {endpoint_name!r} has several: {matches}"
             )
@@ -235,7 +251,7 @@ class _CustomIdentityComponent(_IdentityComponent) :
         super().__post_init__()
 
         if self.name.lower() in IdentityConstants.RESERVED_NAMES :
-            raise ValueError(f"identity name {self.name!r} is reserved by the library")
+            raise HeimdallValueError(f"identity name {self.name!r} is reserved by the library")
 
     def _missing(self, value: None | str) -> NoReturn :
         raise IdentityResolverError(self.error_name, f"custom resolver must return a non-empty value, got {value!r}")
@@ -297,9 +313,9 @@ def _is_supported_type(value_type: object) -> bool :
 
 def _check_value_type(label: str, value_type: object) -> None :
     if not isinstance(value_type, type) :
-        raise TypeError(f"{label} must be a type, got {value_type!r}")
+        raise HeimdallTypeError(f"{label} must be a type, got {value_type!r}")
     if not _is_supported_type(value_type) :
         supported = ", ".join(t.__name__ for t in IdentityConstants.SUPPORTED_VALUE_TYPES)
-        raise ValueError(f"{label} {value_type.__name__} is not supported; use one of: {supported}")
+        raise HeimdallValueError(f"{label} {value_type.__name__} is not supported; use one of: {supported}")
 
 

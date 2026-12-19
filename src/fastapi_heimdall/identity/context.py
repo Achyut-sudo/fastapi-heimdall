@@ -5,6 +5,8 @@ from types import MappingProxyType
 from typing import Any
 
 from fastapi import Request
+from fastapi_heimdall.errors import HeimdallTypeError
+from fastapi_heimdall.errors import HeimdallValueError
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,12 +21,12 @@ class IdentityContext:
 
     def __post_init__(self) -> None:
         if not isinstance(self.request, Request):
-            raise TypeError(f"request must be a Request, got {type(self.request).__name__}")
+            raise HeimdallTypeError(f"request must be a Request, got {type(self.request).__name__}")
         if not isinstance(self.endpoint_kwargs, Mapping):
-            raise TypeError(f"endpoint_kwargs must be a mapping, got {type(self.endpoint_kwargs).__name__}")
+            raise HeimdallTypeError(f"endpoint_kwargs must be a mapping, got {type(self.endpoint_kwargs).__name__}")
 
         if type(self.route_path) is not str or not self.route_path.startswith("/"):
-            raise ValueError(f"route_path must be a URL template starting with '/', got {self.route_path!r}")
+            raise HeimdallValueError(f"route_path must be a URL template starting with '/', got {self.route_path!r}")
 
         request = self.request
         object.__setattr__(self, "method", request.method)

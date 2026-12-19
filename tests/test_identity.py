@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from starlette.requests import Request
 
 from fastapi_heimdall.errors import (
+    DuplicateComponentError,
     DuplicateComponentNameError,
     IdentityComponentCountError,
     IdentityResolverError,
@@ -31,6 +32,10 @@ def make_request(*, headers=(), client=("1.2.3.4", 5000), path_params=None, quer
     if client is not None:
         scope["client"] = client
     return Request(scope)
+
+
+def framed(*values):
+    return "|".join(f"{len(value)}[{value}]" for value in values)
 
 
 def make_ctx(kwargs=None, route_path="/items/{item_id}", **request_kwargs):
@@ -96,7 +101,7 @@ class TestIdentityContext:
 class TestIP:
     def test_defaults_and_resolve(self):
         assert (IP.name, IP.shared, IP.claimed) == ("ip", True, False)
-        assert IP.resolve(make_ctx()) == "request_based[ip]1.2.3.4"
+        assert IP.resolve(make_ctx()) == framed("1.2.3.4")
         assert IP.arguments == ()
 
     def test_no_client_is_missing(self):
@@ -108,7 +113,7 @@ class TestIP:
         assert isinstance(ip_arg, IPIdentity)
         assert (ip_arg.name, ip_arg.shared, ip_arg.claimed) == ("ip", True, False)
         assert ip_arg.arguments == ("client_ip",)
-        assert ip_arg.resolve(make_ctx({"client_ip": "9.9.9.9"})) == "argument_based[ip]9.9.9.9"
+        assert ip_arg.resolve(make_ctx({"client_ip": "9.9.9.9"})) == framed("9.9.9.9")
         with pytest.raises(MissingIdentity):
             ip_arg.resolve(make_ctx({"client_ip": None}))
 
@@ -116,7 +121,10 @@ class TestIP:
         ip_arg = IP.from_argument("client_ip")
         assert ip_arg != IP
         assert ip_arg.name == IP.name == "ip"
-        assert IP.resolve(make_ctx()) != ip_arg.resolve(make_ctx({"client_ip": "1.2.3.4"}))
+        assert IP.resolve(make_ctx()) == ip_arg.resolve(make_ctx({"client_ip": "1.2.3.4"}))
+        assert IP.key_name(True) == "r[ip]"
+        assert ip_arg.key_name(True) == "a[ip]"
+        assert IP.key_name(True) != ip_arg.key_name(True)
 
     def test_from_argument_rejects_bad_parameter_name(self):
         with pytest.raises(ValueError):
@@ -155,20 +163,20 @@ class TestHelpers:
             path_params={"item_id": "042"},
             query=b"client_id=c1",
         )
-        assert Identity.from_header("X-Api-Key").resolve(ctx) == "request_based[header.x-api-key]k1"
-        assert Identity.from_cookie("session").resolve(ctx) == "request_based[cookie.session]s1"
-        assert Identity.from_query("client_id").resolve(ctx) == "request_based[query.client_id]c1"
-        assert Identity.from_path("item_id").resolve(ctx) == "request_based[path.item_id]042"
-        assert USERNAME.resolve(ctx) == "model_based[model.LoginRequest.username]alice"
-        assert Identity.from_authorization("Basic").resolve(ctx) == "request_based[authorization.basic]alice"
+        assert Identity.from_header("X-Api-Key").resolve(ctx) == framed("k1")
+        assert Identity.from_cookie("session").resolve(ctx) == framed("s1")
+        assert Identity.from_query("client_id").resolve(ctx) == framed("c1")
+        assert Identity.from_path("item_id").resolve(ctx) == framed("042")
+        assert USERNAME.resolve(ctx) == framed("alice")
+        assert Identity.from_authorization("Basic").resolve(ctx) == framed("alice")
         assert (
             Identity.from_argument("user_id").resolve(ctx)
-            == "argument_based[argument.user_id]7"
+            == framed("7")
         )
 
     def test_bearer(self):
         ctx = make_ctx(headers=[("Authorization", "Bearer tok")])
-        assert Identity.from_authorization("Bearer").resolve(ctx) == "request_based[authorization.bearer]tok"
+        assert Identity.from_authorization("Bearer").resolve(ctx) == framed("tok")
 
     @pytest.mark.parametrize(
         "header",
@@ -208,8 +216,8 @@ class TestHelpers:
     def test_int_and_uuid_values_become_str(self):
         uid = uuid.UUID(int=1)
         ctx = make_ctx({"n": 42, "u": uid})
-        assert Identity.from_argument("n").resolve(ctx) == "argument_based[argument.n]42"
-        assert Identity.from_argument("u").resolve(ctx) == f"argument_based[argument.u]{uid}"
+        assert Identity.from_argument("n").resolve(ctx) == framed("42")
+        assert Identity.from_argument("u").resolve(ctx) == framed(str(uid))
 
     @pytest.mark.parametrize("value", [True, 1.5, object(), b"x"])
     def test_unsupported_value_type_is_500(self, value):
@@ -225,7 +233,7 @@ class TestCustom:
     def test_defaults_and_resolve(self):
         tenant = Identity("tenant", lambda ctx: "acme")
         assert (tenant.name, tenant.shared, tenant.claimed) == ("tenant", True, True)
-        assert tenant.resolve(make_ctx()) == "custom[tenant]acme"
+        assert tenant.resolve(make_ctx()) == framed("acme")
         assert tenant.arguments == ()
 
     def test_flags_are_keyword_only(self):
@@ -250,7 +258,7 @@ class TestCustom:
             Identity("tenant", resolver).resolve(make_ctx())
 
     def test_int_value_is_accepted(self):
-        assert Identity("tenant", lambda ctx: 42).resolve(make_ctx()) == "custom[tenant]42"
+        assert Identity("tenant", lambda ctx: 42).resolve(make_ctx()) == framed("42")
 
     @pytest.mark.parametrize("name", ["ip", "IP", "Ip"])
     def test_reserved_names_refused(self, name):
@@ -280,9 +288,8 @@ class TestComposite:
         assert type(combo) is Identity
         assert combo.name == "ip|model.LoginRequest.username"
         assert (combo.shared, combo.claimed) == (False, False)
-        assert combo.resolve(make_ctx({"body": Body("alice")})) == (
-            "request_based[ip]1.2.3.4:model_based[model.LoginRequest.username]alice"
-        )
+        assert combo.resolve(make_ctx({"body": Body("alice")})) == framed("1.2.3.4", "alice")
+        assert combo.key_name(True) == "r[ip]|m[model.LoginRequest.username]"
 
     def test_all_shared_and_all_claimed(self):
         combo = Identity.from_query("q") | Identity("tenant", lambda ctx: "t")
@@ -358,7 +365,7 @@ class TestFromModel:
         )
 
     def test_found_by_exact_type_whatever_the_parameter_name(self):
-        assert USERNAME.resolve(make_ctx({"payload": Body("bob")})).endswith("bob")
+        assert USERNAME.resolve(make_ctx({"payload": Body("bob")})) == framed("bob")
 
     def test_subclass_instance_does_not_match(self):
         with pytest.raises(MissingIdentity):
@@ -569,7 +576,7 @@ class TestFromArgumentHasNoAttribute:
             Identity.from_argument("current_user", attribute="id")
 
     def test_reads_the_whole_argument(self):
-        assert Identity.from_argument("user_id").resolve(make_ctx({"user_id": 7})) == "argument_based[argument.user_id]7"
+        assert Identity.from_argument("user_id").resolve(make_ctx({"user_id": 7})) == framed("7")
 
 
 class Colour(StrEnum):
@@ -607,8 +614,8 @@ class TestSupportedValueTypes:
                 return "something else"
 
         ctx = make_ctx({"t": Tag("abc"), "c": Count(7)})
-        assert Identity.from_argument("t").resolve(ctx).endswith("]abc")
-        assert Identity.from_argument("c").resolve(ctx).endswith("]7")
+        assert Identity.from_argument("t").resolve(ctx) == framed("abc")
+        assert Identity.from_argument("c").resolve(ctx) == framed("7")
 
     def test_empty_str_enum_value_is_missing(self):
         class Empty(StrEnum):
@@ -622,7 +629,7 @@ class TestSupportedValueTypes:
         [("abc", "abc"), (42, "42"), (Colour.RED, "red"), (Level.HIGH, "3")],
     )
     def test_supported_values_are_converted(self, value, text):
-        assert Identity.from_argument("x").resolve(make_ctx({"x": value})) == f"argument_based[argument.x]{text}"
+        assert Identity.from_argument("x").resolve(make_ctx({"x": value})) == framed(text)
 
     @pytest.mark.parametrize("value", [Plain.A, True, 1.5, [1], {"a": 1}])
     def test_unsupported_values_are_500(self, value):
@@ -630,7 +637,7 @@ class TestSupportedValueTypes:
             Identity.from_argument("x").resolve(make_ctx({"x": value}))
 
     def test_custom_resolver_values_follow_the_same_list(self):
-        assert Identity("t", lambda ctx: Colour.RED).resolve(make_ctx()) == "custom[t]red"
+        assert Identity("t", lambda ctx: Colour.RED).resolve(make_ctx()) == framed("red")
         with pytest.raises(IdentityResolverError):
             Identity("t", lambda ctx: 1.5).resolve(make_ctx())
 
@@ -656,7 +663,7 @@ class TestSupportedValueTypes:
 class TestIPValidation:
     @pytest.mark.parametrize("address", ["1.2.3.4", "::1", "2001:db8::1"])
     def test_valid_client_ip(self, address):
-        assert IP.resolve(make_ctx(client=(address, 1))) == f"request_based[ip]{address}"
+        assert IP.resolve(make_ctx(client=(address, 1))) == framed(address)
 
     @pytest.mark.parametrize("address", ["testclient", "1.2.3", "not-an-ip"])
     def test_invalid_client_ip_is_500(self, address):
@@ -665,7 +672,7 @@ class TestIPValidation:
 
     def test_from_argument_valid_and_invalid(self):
         ip_arg = IP.from_argument("client_ip")
-        assert ip_arg.resolve(make_ctx({"client_ip": "::1"})) == "argument_based[ip]::1"
+        assert ip_arg.resolve(make_ctx({"client_ip": "::1"})) == framed("::1")
         with pytest.raises(IdentityResolverError):
             ip_arg.resolve(make_ctx({"client_ip": "999.1.1.1"}))
         with pytest.raises(IdentityResolverError):
@@ -739,9 +746,33 @@ class TestCompositeCollisions:
         both = Identity("id1", tenant) | Identity("id2", tenant)
         assert both.component_names == ("id1", "id2")
 
-    def test_same_name_is_a_name_collision(self):
-        with pytest.raises(DuplicateComponentNameError):
+    def test_identical_component_on_both_sides(self):
+        with pytest.raises(DuplicateComponentError) as info:
             Identity.from_header("X") | Identity.from_header("x")
+        assert info.value.first.name == info.value.second.name == "header.x"
+        assert isinstance(info.value, ValueError)
+
+    def test_identical_custom_component_on_both_sides(self):
+        def tenant(ctx):
+            return "acme"
+
+        with pytest.raises(DuplicateComponentError):
+            Identity("tenant", tenant) | Identity("tenant", tenant)
+
+    def test_same_name_different_source_is_a_name_collision(self):
+        def from_header(ctx):
+            return "a"
+
+        def from_body(ctx):
+            return "b"
+
+        with pytest.raises(DuplicateComponentNameError) as info:
+            Identity("tenant", from_header) | Identity("tenant", from_body)
+        assert info.value.name == "tenant"
+
+    def test_identical_component_inside_a_composite(self):
+        with pytest.raises(DuplicateComponentError):
+            (IP | Identity.from_header("X")) | Identity.from_header("X")
 
     def test_ip_and_ip_from_argument_cannot_be_combined(self):
         with pytest.raises(DuplicateComponentNameError):
@@ -767,3 +798,70 @@ class TestCompositeCollisions:
         )
         with pytest.raises(IdentityComponentCountError):
             Identity._from_components(components)
+
+
+class TestKeyName:
+    def test_short_and_long(self):
+        assert IP.key_name(True) == "r[ip]"
+        assert IP.key_name(False) == "request_based[ip]"
+
+    @pytest.mark.parametrize(
+        ("identity", "short", "long"),
+        [
+            (Identity.from_header("X-Api-Key"), "r[header.x-api-key]", "request_based[header.x-api-key]"),
+            (Identity.from_argument("user_id"), "a[argument.user_id]", "argument_based[argument.user_id]"),
+            (USERNAME, "m[model.LoginRequest.username]", "model_based[model.LoginRequest.username]"),
+            (Identity("tenant", lambda ctx: "t"), "c[tenant]", "custom[tenant]"),
+        ],
+    )
+    def test_every_kind(self, identity, short, long):
+        assert identity.key_name(True) == short
+        assert identity.key_name(False) == long
+
+    def test_composite_in_key_order(self):
+        combo = Identity("tenant", lambda ctx: "t") | Identity.from_argument("user_id") | IP
+        assert combo.key_name(True) == "r[ip]|a[argument.user_id]|c[tenant]"
+
+    def test_ip_and_ip_from_argument_differ_only_in_the_key_name(self):
+        ip_arg = IP.from_argument("client_ip")
+        assert IP.name == ip_arg.name
+        assert IP.key_name(True) != ip_arg.key_name(True)
+        assert IP.key_name(False) != ip_arg.key_name(False)
+
+    @pytest.mark.parametrize("use_code", [1, None, "yes"])
+    def test_use_code_must_be_a_bool(self, use_code):
+        with pytest.raises(TypeError):
+            IP.key_name(use_code)
+
+
+class TestFraming:
+    def test_one_value(self):
+        assert IP.resolve(make_ctx()) == "7[1.2.3.4]"
+
+    def test_composite_joined_by_bar_in_key_order(self):
+        combo = USERNAME | IP
+        assert combo.resolve(make_ctx({"body": Body("alice")})) == "7[1.2.3.4]|5[alice]"
+
+    def test_length_counts_the_converted_text(self):
+        assert Identity.from_argument("n").resolve(make_ctx({"n": 12345})) == "5[12345]"
+
+    def test_length_counts_characters_not_bytes(self):
+        assert Identity("t", lambda ctx: "é漢").resolve(make_ctx()) == "2[é漢]"
+
+    @pytest.mark.parametrize("value", ["a]b", "[x]", "a|b", "1[2]", "9:x", "]|[", "{}"])
+    def test_structural_characters_inside_a_value_are_counted(self, value):
+        assert Identity("t", lambda ctx: value).resolve(make_ctx()) == f"{len(value)}[{value}]"
+
+    def test_moving_text_between_values_never_gives_the_same_string(self):
+        a = Identity.from_header("X-A")
+        b = Identity.from_header("X-B")
+        combo = a | b
+        first = make_ctx(headers=[("X-A", "a]|1[b"), ("X-B", "c")])
+        second = make_ctx(headers=[("X-A", "a"), ("X-B", "b]|1[c")])
+        assert combo.resolve(first) != combo.resolve(second)
+
+    def test_same_values_give_the_same_string(self):
+        combo = USERNAME | IP
+        ctx = make_ctx({"body": Body("alice")})
+        assert combo.resolve(ctx) == combo.resolve(make_ctx({"body": Body("alice")}))
+
