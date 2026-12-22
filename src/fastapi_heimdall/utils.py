@@ -78,3 +78,14 @@ def validate_endpoint_url(v: str) -> str:
     #     return f"{parsed.path}?{sorted_query}"
 
     return parsed.path
+
+
+def check_exempt_value(exempt : object, owner : str) -> None :
+    if exempt is None or exempt is False or callable(exempt) :
+        return
+    if exempt is True :
+        raise HeimdallValueError(
+            f"{owner}: exempt=True would exempt every request and switch the limit off; "
+            f"to remove a limit, remove its decorator"
+        )
+    raise HeimdallTypeError(f"{owner}: exempt must be None or a callable, got {exempt!r}")

@@ -141,13 +141,15 @@ class TestExempt:
         assert endpoint_limit(exempt=exempt).exempt is exempt
         assert shared_limit(exempt=exempt).exempt is exempt
 
-    def test_true_is_refused(self):
-        with pytest.raises(TypeError, match="exempt=True would switch the limit off"):
+    def test_true_is_a_wrong_value(self):
+        with pytest.raises(ValueError, match="exempt=True would switch the limit off; remove the decorator instead"):
             endpoint_limit(exempt=True)
+        with pytest.raises(HeimdallError):
+            shared_limit(exempt=True)
 
-    @pytest.mark.parametrize("exempt", [1, "yes", 0])
-    def test_other_values_are_refused(self, exempt):
-        with pytest.raises(TypeError, match="exempt must be None, False or a callable"):
+    @pytest.mark.parametrize("exempt", [1, "yes", 0, 1.5])
+    def test_other_types_are_refused(self, exempt):
+        with pytest.raises(TypeError, match="exempt must be None or a callable"):
             shared_limit(exempt=exempt)
 
 

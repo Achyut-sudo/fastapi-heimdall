@@ -104,7 +104,7 @@ publishable on its own. An app uses it like any third-party library.
                       after-phase; the wrapper hands it the request uuid and exact keys
                       through the ASGI scope; supersedes Decision 23 (no hidden Response).
   Updated for 24    - Decisions 4, 8, 13B, 13D, 19, 22, 23 (marked superseded).
-  Decision 25 (new) - 429 and 401 are library exceptions (RateLimited, MissingIdentity);
+  Decision 25 (new) - 429 and 401 are library exceptions (RateLimitedError, MissingIdentity);
                       bind installs default handlers (20B shape) unless the app has
                       registered its own handler for that exception class.
   Updated for 25    - Decisions 9B, 20B.
@@ -242,6 +242,29 @@ publishable on its own. An app uses it like any third-party library.
                       implementing the Storage interface (high-level, atomic
                       operations); v1 ships RedisStorage and InMemoryStorage.
   Updated for 54    - Decision 20A.
+  Decision 55 (new) - non-public attributes and methods use ONE leading underscore;
+                      classes not meant for subclassing are marked @typing.final.
+                      Refactor parked until the non-Redis core is stable.
+  Decision 56 (new) - RateLimiter(storage, *, prefix="rl", default_policy,
+                      default_budget, exempt, long_keys, hash_value, logger_name,
+                      log_values, log_hash_values): flat settings (KeySettings /
+                      LogSettings built inside); shared_rate_limit() without a
+                      budget uses default_budget.
+  Updated for 56    - Decisions 6C, 20A, 47, 50, 51.
+  Decision 57 (new) - binding is explicit: limiter.bind(app, strict=False) per
+                      limiter; no library-wide bind; an endpoint of a limiter that
+                      was never bound fails loudly on its first request.
+  Decision 58 (new) - bind is one library-level call per app,
+                      fastapi_heimdall.bind(app, strict=True): one walk over the
+                      app's routes binds every tagged endpoint of every limiter;
+                      strict defaults to True; under one prefix a budget name may be
+                      shared only through the SAME Budget object (storages are never
+                      compared); limiter.disable() / enable() switch a limiter off/on.
+  Updated for 58    - Decisions 54, 57.
+  Decision 59 (new) - PLANNED storage layout (to be discussed with the storage code):
+                      one sorted set per rule key instead of hashes with HEXPIRE;
+                      expired entries removed by score; TTL refreshed to the window
+                      on every write; Redis 7.4+ no longer needed.
 ```
 
 ## CORE CONCEPTS
@@ -650,6 +673,8 @@ DECIDED: Per endpoint.
   Reason: sharing is always explicit; @rate_limit() never shares.
 
   @shared_rate_limit has NO default - budget argument is required.
+  REVISED by Decision 56: @limiter.shared_rate_limit() with no budget uses the
+  limiter's default_budget; without one it is an error at decoration.
     Reason: a default budget would silently merge every endpoint that skips
     the argument (e.g. /login and /reports/export sharing one limit).
     A budget exists to NAME what is shared; an unnamed default defeats that.
@@ -1902,8 +1927,8 @@ DECIDED: C - tag + discovery, endpoint part = short hash of the URL template.
     report_retry_after (10A) and the several-policies rule (Decision 11: the longest
     reported lockout). A plain Reject reports neither.
   error_description never reveals which policy, identity or limit was hit.
-  This is the DEFAULT response: the wrapper raises RateLimited(retry_after) and the
-  default handler builds it; an app handler for RateLimited replaces it (Decision 25).
+  This is the DEFAULT response: the wrapper raises RateLimitedError(retry_after) and the
+  default handler builds it; an app handler for RateLimitedError replaces it (Decision 25).
 ```
 
 ### 20C: What if Redis no longer knows the script (NOSCRIPT)?
@@ -2176,7 +2201,7 @@ Problem: Decision 20B fixes one body shape, but apps have their own error shapes
 
 Options:
   A) Wrapper returns the response  - JSONResponse(429) built by the wrapper
-  B) Library exceptions + default  - wrapper raises RateLimited(retry_after) /
+  B) Library exceptions + default  - wrapper raises RateLimitedError(retry_after) /
      handlers                        MissingIdentity; bind installs default handlers
                                      unless the app registered its own
   C) Response factory in config    - RateLimiter(..., on_rejected=fn(retry_after))
@@ -2194,13 +2219,19 @@ Pros / Cons:
                     a second hook for the 401
 
 DECIDED: B - library exceptions + default handlers.
-  RateLimited(retry_after: int | None)   retry_after None = not reported (10A, 11)
+  RateLimitedError(retry_after: int | None)   retry_after None = not reported (10A, 11)
+    (named RateLimitedError, not RateLimited: library exceptions end in "Error"
+     (PEP 8, Decision 52); Flask-Limiter / slowapi call it RateLimitExceeded)
+    status_code 429; details = the 20B body, built fresh on every access (a shared
+    dict would leak one request's retry_after into every later 429); body keys,
+    values and the status code live in RateLimitedErrorConstants; retry_after must
+    be a positive int or None (HeimdallTypeError / HeimdallValueError)
   MissingIdentity                        missing identity value (9B)
   bind(app): for each of the two classes, installs the default handler ONLY if the
   app has no handler registered for that exact class. Order does not matter: an app
   handler registered after bind replaces the default (handlers are kept per class).
   Default handlers:
-    RateLimited     -> 429, 20B body, Retry-After header + retry_after field when
+    RateLimitedError     -> 429, 20B body, Retry-After header + retry_after field when
                        retry_after is not None
     MissingIdentity -> 401, same body shape (error / error_description)
   A rejected request wrote nothing, so the outcome middleware's record stays empty
@@ -3608,8 +3639,32 @@ DECIDED: B - default / override.
   ("X-Internal: true") can be sent by anyone and turns exempt into a bypass of every
   limit - same reasoning as claimed identities (14). The library cannot check this
   (the predicate is arbitrary); the docs say it at every exempt parameter.
-  Not decided yet (build step 9): the predicate's exact signature (sync / async, the
-  context it receives) and what an exception inside it does.
+  The predicate (decided after 56):
+    - receives the IdentityContext - the same data as identity resolvers: the
+      Request, the route, and the endpoint's resolved arguments (so the result of
+      FastAPI dependencies, e.g. the authenticated user, is already there)
+    - may be sync OR async: the wrapper calls it and awaits the result if it is
+      awaitable (inspect.isawaitable) - covers async def, plain functions and callable
+      objects with an async __call__. Docs: keep sync predicates fast (they run on the
+      event loop); use async def for I/O. (Identity resolvers stay sync only.)
+      Options considered: sync only (consistent with resolvers; most work is already
+      done by dependencies) / both (CHOSEN: an async allowlist lookup is a real need,
+      and it costs one isawaitable check)
+    - must return exactly True or False, so a truthy object (a user record, a
+      non-empty string) can never exempt a request by accident
+    - everything that goes wrong inside the predicate is ONE error type, like custom
+      identity resolvers (IdentityResolverError, 9B):
+        it raises        -> ExemptResolverError(owner, repr(exc)), raised FROM the
+                            original (raise ... from exc), so its traceback stays
+                            attached for logs
+        it returns a non-bool -> ExemptResolverError(owner, "must return True or
+                            False, got <type>")
+      ExemptResolverError(owner, detail) is a HeimdallError; message
+      "<owner>: exempt predicate failed: <detail>". No handler catches it: the client
+      sees a generic 500 Internal Server Error - nothing from the predicate reaches
+      the response.
+      Options considered for an exception: propagate (CHOSEN, loud - the bug gets
+      fixed) / fail closed (treat as not exempt - quieter, hides a broken predicate)
   Values: the limiter takes None or a function; a decorator takes None, a function
   or False; exempt=True is refused (TypeError) - removing the decorator is the
   honest way to switch a limit off.
@@ -3889,6 +3944,8 @@ DECIDED: B - internal, not public (Decision 46 keeps endpoint limits object-free
       function is not reachable, so not a security gap - and legitimate for
       conditional routes, one limiter shared by two apps, partial test apps);
       strict=True collects every unbound endpoint and raises once listing them all
+      REVISED by Decision 58: strict defaults to True again (as Decision 19 first had
+      it); strict=False is the explicit opt-out for those legitimate cases
     - strict lives on bind, not on the limiter: one limiter shared by two apps can be
       strict for one and lenient for the other
     - logger_name=False (51) also silences these warnings - use strict=True to catch
@@ -4051,8 +4108,12 @@ DECIDED: B (the same pattern as requests.RequestException, httpx.HTTPError,
       UnboundEndpointError, caught by bind for strict mode)
     - NotImplementedError stays a built-in (a programming placeholder, not a library
       error); except clauses are unaffected
+    - names end in "Error" (PEP 8): RateLimitedError, UnboundEndpointError, ...
+      MissingIdentity is the one exception without it; renaming it to
+      MissingIdentityError is parked with the display-name refactor (after the
+      non-Redis core is stable)
   Configuration errors (raised at import / decoration) are developer mistakes fixed in
-  code; runtime errors (bind, later Redis failures and RateLimited) are the ones apps
+  code; runtime errors (bind, later Redis failures and RateLimitedError) are the ones apps
   catch - both share the root.
 ```
 
@@ -4155,4 +4216,471 @@ DECIDED: B.
   make the decorator, exempt, bind, 401 and 429 testable); RedisStorage (keys.py, the
   Lua script, scripts.py) comes last.
   Redis 7.4+ is needed for RedisStorage only.
+```
+
+## DECISION 55: One or two leading underscores for non-public members?
+
+```text
+Problem: the code mixes "_name" and "__name". Policy, RateLimiter, identity and
+  _Route use "__" (name mangling: inside class C, self.__x becomes self._C__x);
+  limits, settings and storage use "_". The suggestion was "__" everywhere in public
+  classes, since they will rarely be subclassed.
+
+Options:
+  A) One "_" for every non-public attribute and method (PEP 8); classes not meant for
+     subclassing marked @typing.final
+  B) "__" everywhere in public classes
+  C) Leave it mixed
+
+Pros / Cons:
+  One "_" (A)    + the Python convention (PEP 8: one underscore for non-public;
+                   two only to avoid name clashes with subclasses)
+                 + no mangling bugs; tests and debugging read obj._x
+                 + @final states "do not subclass" explicitly; type checkers enforce it
+                 - attributes stay reachable (as they are with "__" too)
+  "__" (B)       - mangling is not privacy (obj._C__x still works)
+                 - cannot apply to dataclass fields (the field name is the constructor
+                   argument): KeySettings, Rule, the actions would stay "_"/public,
+                   so the code would remain mixed
+                 - slot names must be written in the mangled form; easy to get wrong
+                 - blocks legitimate subclassing (test doubles, extensions)
+  Mixed (C)      - the inconsistency is what produced the bugs below
+
+  Bugs mangling has already caused here:
+    _Limit.__build_scope_code never overridden by subclasses (abstract, uninstantiable);
+    __scope class attributes unreadable from the base class; __instance_id and
+    self.__routes AttributeErrors; RateLimiter.__budgets vs the "_budgets" slot.
+
+DECIDED: A.
+  - every non-public attribute and method: one leading underscore
+  - @typing.final on classes not meant for subclassing (RateLimiter, Policy, Budget,
+    PolicySet, ...)
+  - mechanical refactor (mainly Policy, RateLimiter, identity, _Route); parked with
+    the naming refactor (display_name / label, MissingIdentity -> MissingIdentityError)
+    until the non-Redis core is stable
+```
+
+## DECISION 56: What does RateLimiter take, and may shared_rate_limit have a default?
+
+```text
+Problem: the limiter's constructor grew settings (Decisions 50, 51) and the
+  implementation took them flat; and grouping many endpoints under one budget meant
+  repeating the budget in every @shared_rate_limit(...).
+```
+
+### 56A: The constructor
+
+```text
+Options:
+  A) Settings objects  - RateLimiter(storage, key_settings=KeySettings(...),
+                                     log_settings=LogSettings(...))
+  B) Flat arguments    - RateLimiter(storage, prefix=..., long_keys=..., logger_name=...)
+
+Pros / Cons:
+  Objects (A)  + one argument per concern
+               - users build two extra objects for a couple of options
+  Flat (B)     + the common case reads in one line; every option is visible in the
+                 signature and in IDE completion
+               - a longer signature
+
+DECIDED: B.
+  RateLimiter(
+      storage,                          required (Decision 54)
+      *,
+      prefix="rl",                      KeyConstants.DEFAULT_PREFIX
+      default_policy=None,              @rate_limit() without policies (6D, 27)
+      default_budget=None,              @shared_rate_limit() without a budget (56B)
+      exempt=None,                      None or a callable (47)
+      long_keys=False, hash_value=True,                       -> KeySettings (50)
+      logger_name=None, log_values=False, log_hash_values=None, -> LogSettings (51)
+  )
+  - KeySettings / LogSettings are still built inside (keys.py takes KeySettings);
+    their own checks raise their own errors - not re-wrapped: wrapping would hide the
+    precise message and downgrade HeimdallTypeError / HeimdallValueError to a plain
+    HeimdallError (52)
+  - storage first, everything else keyword-only: RateLimiter(InMemoryStorage()) is a
+    complete setup
+  - exempt (47): utils.check_exempt_value accepts None, False or a callable; True ->
+    HeimdallValueError ("would exempt every request"), anything else ->
+    HeimdallTypeError. The limiter additionally refuses False (HeimdallValueError:
+    "only meaningful on a decorator"); a decorator refuses True first with its own
+    message ("remove the decorator instead")
+```
+
+### 56B: May shared_rate_limit() have a default budget?
+
+```text
+Options:
+  A) No default (6C as first decided)
+  B) The limiter's default_budget when no budget is passed
+
+Pros / Cons:
+  No default (A)    + the budget is visible at every call site
+                    - a group of endpoints sharing one budget repeats it everywhere
+  Default (B)       + like a router's shared prefix: one limiter for a group, its
+                      endpoints share its budget without repeating it
+                    + the same trade-off default_policy already makes for rate_limit()
+                    + sharing itself stays explicit: the decorator still says
+                      shared_rate_limit; only WHICH budget moves to the limiter
+                    - the reader looks at the limiter to see which budget
+
+DECIDED: B.
+  @limiter.shared_rate_limit()            -> limiter.default_budget
+  @limiter.shared_rate_limit(budget)      -> that budget (explicit always wins)
+  - no budget and no default_budget -> error at decoration (import), never silently
+    unlimited
+  - default_budget is registered at construction (same registry rules, 43C / 44)
+  - limiters are not nested: each has its own default_budget, default_policy,
+    registries and bind
+  - several limiters on ONE storage with the SAME prefix: budget names must differ
+    across them (each registry only sees its own budgets, 6B) - or give each limiter
+    its own prefix
+```
+
+## DECISION 57: Who binds the limiters to the app?
+
+```text
+Problem: bind(app) (Decisions 19, 49) attaches a limiter to an app: it finds the
+  routes, freezes the limits, checks endpoint signatures and installs the default
+  handlers. With several limiters (56B: e.g. one per group of endpoints), should every
+  limiter be bound by the user, or should the library bind them all?
+
+Options:
+  A) Explicit, per limiter           - auth_limiter.bind(app); api_limiter.bind(app)
+  B) Library-wide                    - fastapi_heimdall.bind_all(app) binds every
+                                       limiter ever created
+  C) Automatic                       - on app startup or the first request
+  D) Explicit, several at once       - fastapi_heimdall.bind(app, l1, l2, strict=...)
+
+Pros / Cons:
+  Explicit (A)    + visible; each limiter picks its own strict; works with several
+                    apps (each limiter binds to the app it belongs to); no global state
+                  + the standard extension pattern (Flask-Limiter init_app, slowapi,
+                    FastAPI include_router)
+                  - one line per limiter; a forgotten bind leaves endpoints unbound
+                    (covered by the safety net below)
+  Library (B)     - needs a global list of all limiters: the module-level registry
+                    rejected in 49 (mixes apps, grows across tests, keeps limiters
+                    alive)
+                  - with two apps in one process a limiter is bound to an app it does
+                    not belong to; one strict for all
+  Automatic (C)   - the limiter does not know the app unless it is handed over, so a
+                    call is needed anyway; first-request binding hides configuration
+                    errors until traffic arrives (against fail-at-startup)
+  Several (D)     + one line for many limiters, still explicit, no global state
+                  - a second way to do the same thing
+
+DECIDED: A.
+  limiter.bind(app, strict=False)
+  - one call per limiter, after all routers are included
+  - strict (49): False -> unbound endpoints and shadowed duplicate routes are logged
+    as warnings; True -> collected and raised once (for CI / production startup)
+  - safety net (never-bound limiter): a decorated endpoint whose limiter was never
+    bound (limit not frozen) raises a clear error on its FIRST REQUEST, e.g.
+      "endpoint 'login' is rate-limited but its limiter was never bound; call
+       limiter.bind(app)"
+    A forgotten bind is loud, never silently unlimited (exact error class: with the
+    decorators, build step E). It cannot fail at startup: a never-bound limiter runs
+    no code at startup (its decorators ran at import, before the app existed; bind is
+    its only link to the app).
+  - kept simple - considered and NOT done:
+      * a cross-limiter startup check (one limiter's bind reporting endpoints of
+        other, never-bound limiters it sees in the app's routes)
+      * a per-limiter flag choosing between failing and running UNLIMITED when
+        unbound - "misconfigured means unprotected" is the riskiest behaviour for a
+        rate limiter
+  - a bound limiter: strict=True requires every limit to have a route (and refuses
+    shadowed duplicate routes) - errors at startup; strict=False warns and ignores
+    them, since they can never be reached
+  - D can be added later as a convenience without changing A
+  REVISED by Decision 58: bind is ONE library-level call per app,
+  fastapi_heimdall.bind(app, strict=True), not limiter.bind(app); strict now
+  defaults to True. The rules above (what strict covers, the safety net) carry over.
+```
+
+## DECISION 58: One bind per app, storage location, shared budgets, disabling
+
+```text
+Problem: per-limiter bind (57) walks the app's routes once per limiter, and makes the
+  user call bind for every limiter. Limiters are independent of apps: what decides the
+  bookkeeping is the keys (prefix + scope). Some limiters must be switchable off while
+  still sharing a budget with others.
+```
+
+### 58A: Who binds
+
+```text
+Options:
+  A) Per limiter (57)                - limiter.bind(app)
+  B) One library call per app        - fastapi_heimdall.bind(app, strict=False)
+  C) One library call + per-limiter start() for the limiters that should run
+
+Pros / Cons:
+  Per limiter (A)   - one walk per limiter; a forgotten limiter.bind leaves that
+                      limiter's endpoints unbound
+  Library (B)       + ONE walk over app.routes finds every tagged endpoint of every
+                      limiter - the tags are the source, so no global registry (the
+                      reason 57 rejected a library-wide bind does not apply)
+                    + no limiter can be forgotten
+  Start (C)         - "not started on purpose" and "forgot start()" look the same:
+                      either both run unlimited (silent gap) or both fail (cannot
+                      switch off on purpose)
+
+DECIDED: B.
+  fastapi_heimdall.bind(app, *, strict=True)  - exported from the root (53)
+  strict DEFAULTS TO TRUE (revised): configuration problems fail at startup by
+  default; the legitimate exceptions (conditional routes, a partial test app) opt out
+  with bind(app, strict=False), which turns them into warnings
+  - one call per app, after all routers are included
+  - each limit gets a back-reference to its limiter (set by the decorator), so bind
+    reaches each limiter's settings, budgets and enabled state
+  - strict per call (49, 57): unbound limits, shadowed duplicate routes and the budget
+    conflicts of 58C -> one error listing all of them (True, default) or warnings
+    (False)
+  - the safety net stays (57): if bind is never called, a rate-limited endpoint fails
+    loudly on its first request
+  - ONE APP PER LIMITER (a permanent rule, not a v1 restriction): a limiter - and
+    every endpoint it decorates - belongs to the first app it is bound to. A later
+    bind that finds an endpoint of an already-bound limiter raises:
+      "limiter (prefix 'rl') is already bound to another app; a limiter and the
+       endpoints it decorates belong to one app. Use separate limiters (and
+       separately decorated endpoints) per app."
+    Why: a limiter is configuration for one app. Sharing one across two binds breaks
+    in two ways - the second bind cannot add routes to an already-bound limiter, and
+    the unbound check of the first bind reports endpoints that only the second app
+    serves (depending on bind order).
+    Consequence: a router with rate-limited endpoints cannot be included in two apps
+    (its endpoints carry one limiter's tags). Revisit only if real use cases need it.
+    Options considered:
+      error (CHOSEN) / duplicate the limiter automatically (impossible: the endpoints'
+      tags still point at the original) / limiter.copy() (only helps endpoints
+      decorated separately per app - where a second RateLimiter(...) does the same;
+      the shared-router case stays unsolved)
+  - bind walks into mounted sub-apps (app.mount("/admin", admin_app)): a Mount's
+    routes are part of the same bind, with the mount path as the template prefix
+    (/admin/users) - a mounted sub-app belongs to the same app for the limiter.
+```
+
+### 58B: Can the library tell whether two storages are the same store?
+
+```text
+Problem: two limiters collide only if they write to the SAME store. A first idea was
+  a Storage.location property (InMemoryStorage: unique per instance; RedisStorage:
+  host, port, db) to compare stores.
+
+Why it does not work: location can say "definitely the same" (same host, port, db),
+  never "definitely different". Different-looking locations can be one database:
+  DNS aliases / load balancers / localhost vs 127.0.0.1, a proxy (twemproxy, Envoy, a
+  cloud endpoint) in front of a Redis another limiter reaches directly, Redis Cluster
+  seed nodes, managed services. A check trusting location MISSES exactly those
+  collisions (false negatives - the unsafe direction).
+
+Options:
+  A) location as a best-effort hint     - misses proxies, aliases, clusters silently
+  B) ask Redis who it is (INFO run_id)  - a network call at startup (bind is sync);
+                                          proxies often refuse INFO; one run_id per
+                                          cluster node; still not airtight
+  C) never compare storages: assume any two limiters MIGHT share a store
+
+DECIDED: C. The library does not try to know where data lives. Storage.location was
+  added and removed again; the Storage interface keeps its five operations only.
+  Describing a storage (logs, error messages) uses __repr__, not a protocol member:
+    InMemoryStorage()        -> InMemoryStorage()
+    RedisStorage(client)     -> RedisStorage(host='cache.internal', port=6379, db=0)
+  - every object already has __repr__, so nothing is required of custom storages
+    (they fall back to Python's default repr)
+  - a "location" property would suggest the library compares storages, which it never
+    does (C)
+  - a repr NEVER contains secrets: no password, token or full connection URL
+    (redis://user:secret@host/0 -> host, port and db only)
+  - written with each storage (storage code comes last)
+```
+
+### 58C: Limiters sharing a prefix and a budget name
+
+```text
+  Keys are <prefix>:<scope>:{...}. Under one prefix the budget NAME decides the keys
+  (<prefix>:budget[auth]:...). Scopes that match share counters whenever the stores
+  are the same - across limiters too. The prefix is the limiter namespace: different
+  prefixes keep limiters apart (a separate "limiter name" would be a second prefix).
+
+Options:
+  A) Docs only - "use a unique prefix per limiter"
+  B) bind refuses two limiters with the same prefix
+  C) bind flags only real conflicts, whatever the storages are
+
+Pros / Cons:
+  Docs (A)   - the failure is silent and subtle: limits "feel wrong", hard to trace
+  Refuse (B) - blocks a real setup: two limiters sharing one budget so each can be
+               disabled on its own (58D) need the same prefix
+  Real (C)   + deterministic: never relies on guessing whether two stores are isolated
+             + allows deliberate sharing
+
+DECIDED: C - the 43C rule ("another object with the same name is an error") applied
+  ACROSS limiters, among the limiters found in one bind, whatever their storages:
+
+    same prefix, budget name used by both limiters:
+      the SAME Budget object       -> allowed in both modes, no message
+                                      (same storage: deliberate sharing; different
+                                       storages: same policies, isolated counts)
+      DIFFERENT Budget objects     -> flagged in both modes: warning (strict=False),
+                                      error (strict=True)
+    same template served by two limiters -> already reported as a shadowed duplicate
+    nothing in common                    -> allowed
+
+  Why different objects are flagged even on (seemingly) separate stores: the library
+  cannot prove isolation, and stores that are separate today get merged later. Two
+  budgets with the same name and different policies would then count on ONE counter
+  with two sets of rules - neither limit would mean what it says.
+  The only "false alarm" - two truly separate stores, same prefix, same budget name,
+  different objects - is fixed by giving one limiter another prefix (good practice
+  anyway).
+
+  Message (strict error / warning):
+    "budget 'auth' is defined twice with different Budget objects under the same
+     prefix 'rl' (limiters A and B); if they are meant to be separate, give the
+     limiters different prefixes or the budgets different names; if they are meant to
+     be shared, pass the same Budget object to both"
+  To share: pass the same Budget object (no flag needed). To keep separate: different
+  prefixes or different budget names. To accept the risk knowingly: strict=False
+  (a warning remains).
+  Docs: services sharing a store (other processes, which no check can see) should use
+  different prefixes unless they are meant to share counters.
+```
+
+### 58D: Switching a limiter off
+
+```text
+Options:
+  A) bind(app, disabled=[...])
+  B) Methods on the limiter: limiter.disable() / limiter.enable()
+  C) A library function: fastapi_heimdall.disable(l1, l2)
+
+Pros / Cons:
+  bind list (A)  - suggests a relationship between apps and limiters that does not
+                   exist (limiters are independent of apps)
+  Methods (B)    + the limiter owns its own state; called where the limiter is
+                   configured (if not settings.AI_LIMITS: ai_limiter.disable())
+  Function (C)   - a loop over B; a second way to do one thing
+
+DECIDED: B.
+  - enabled by default: forgetting can never switch protection off; disabling is
+    always explicit
+  - BEFORE BIND ONLY (revised; first decided "any time, also after bind"):
+      * disable() / enable() may be called any number of times before bind; the LAST
+        call before bind wins - the state at bind is what counts. To keep a limiter
+        off, the last call before bind must be disable()
+      * after bind both raise HeimdallRuntimeError ("limiter configuration is frozen
+        after bind")
+      * enabled: a read-only property with the current state
+      * enable() is kept although limiters start enabled: the pair reads naturally
+        and lets configuration code state both outcomes explicitly
+        (if settings.X: limiter.enable() else: limiter.disable())
+    Why not "any time": production runs several processes (uvicorn --workers,
+    gunicorn, several pods), each with its own limiter objects. A runtime switch (e.g.
+    an admin endpoint calling disable()) flips only the worker that handled that
+    request - a limit "off" for one request in four, worse than on or off. Switching is
+    configuration: decided at startup from settings, the same in every worker, locked
+    by bind. A real runtime kill switch would have to live in the shared storage -
+    a separate feature, after v1 if needed.
+    Options considered: any time (per process, inconsistent across workers) / before
+    bind only (CHOSEN) / any time but documented as per process (the trap remains)
+  - bind still binds a disabled limiter's endpoints (routes, freeze, signature checks)
+    and logs every disabled limiter ("limiter disabled: N endpoints run without
+    limits") - an intentional gap stays visible; enabling later cannot reveal hidden
+    configuration errors
+  - the safety net is not affected: a disabled endpoint was bound, so it never raises
+    "never bound"
+  - the wrapper asks "is this limit active?" in ONE place (a small _is_active(limit),
+    in v1 just the limiter's enabled flag), so finer switches can be added there later
+
+  Finer switches - PLANNED, after v1:
+    limiter.disable_endpoint(route_template) / limiter.enable_endpoint(route_template)
+    - the same handle as unlock_endpoint (45): the full route template (str), so the
+      list can come straight from settings / environment variables, and a function
+      served at two templates can be switched off on one path only
+    - templates are known only after bind: a call before bind is kept as pending and
+      checked at bind; after bind it is checked at once. Unknown template -> error
+      (warning with strict=False), with "did you mean ...?" suggestions as in 45 -
+      never silently nothing
+    - the template must be served by THIS limiter's limits -> otherwise
+      HeimdallValueError; a non-str -> HeimdallTypeError
+    - the limiter switch wins: limiter disabled -> all its endpoints off; limiter
+      enabled -> each endpoint follows its own switch
+    - before bind only (like disable / enable); bind logs every disabled endpoint
+    - state: a set of disabled templates per limiter (checked by _is_active)
+    - a small change: one attribute, two methods, _is_active grows - no storage, key
+      or design change
+    Rejected: disable_budget(budget). A budget is the LEDGER, an endpoint is a PARTY
+    writing to it: switching off means "this party stops writing", never "close the
+    ledger", which other endpoints (of this and other limiters) still share.
+    disable_budget is ambiguous (every endpoint using it, or only this limiter's? what
+    about an endpoint that stays enabled?) and the counters are not "off" anyway. To
+    stop everything using a budget: disable those endpoints, or group them under one
+    limiter and disable it.
+    Rejected: disable_limit(endpoint function or budget) - a function reference needs
+    endpoint imports in configuration code, and the budget part is ambiguous as above.
+    Rejected: an enabled=... flag on the decorator - enabled=False is simply "do not
+    decorate", and switches would be scattered across endpoint files instead of
+    central.
+```
+
+## DECISION 59: How are a rule's entries stored? (PLANNED - to discuss with the storage code)
+
+```text
+Problem: the design so far keeps one Redis HASH per rule key, one field per request
+  id, each field expiring on its own with HEXPIRE (Decisions 1, 8) - which is why
+  Redis 7.4+ is required. Direction decided for the storage work; details are settled
+  when the storage code is written.
+
+Options:
+  A) Hash with per-field expiry (HEXPIRE)  - as designed; needs Redis 7.4+
+  B) One sorted set per rule key           - member = request id, score = timestamp
+  C) One Redis key per request with a TTL of the window - Redis expires entries itself
+  D) Sliding window counter                - two fixed-window counters, weighted
+
+Pros / Cons:
+  Hash (A)        + exact; refund = HDEL of the request id
+                  - needs HEXPIRE (Redis 7.4+)
+  Sorted set (B)  + exact; refund = ZREM of the request id
+                  + works on much older Redis versions
+                  + cleanup is ONE command, not a loop:
+                    ZREMRANGEBYSCORE key -inf <now - window>, inside the same atomic
+                    script, then ZCARD counts what is left - O(log N + removed)
+  Key per request (C)
+                  + no cleanup step at all
+                  - the BALANCE is the problem: counting means finding keys by
+                    pattern - SCAN walks the whole keyspace in batches (slow, NOT
+                    atomic: two concurrent requests both see "4"), KEYS blocks the
+                    server, and a Lua script cannot search for keys at all (keys are
+                    declared up front) - the atomic check-then-write (2) is impossible
+                  - a separate INCR counter does not help: Redis does not decrement it
+                    when a key expires (keyspace notifications are fire-and-forget)
+                  - memory: every key has its own overhead (~50-100 bytes + TTL
+                    entry), several times a sorted-set member
+  Counter (D)     + O(1) memory per caller, only INCR / EXPIRE, no cleanup
+                  - approximate (assumes requests spread evenly over the previous
+                    window)
+                  - no refund by request id - only decrementing a counter, which can
+                    undercount at window edges
+                  Worth knowing if memory ever becomes the constraint.
+
+PLANNED: B.
+  - one sorted set per rule key: member = request id, score = timestamp
+  - per check (one atomic script): remove expired entries by score, count, decide,
+    add the request id on success
+  - idle keys: EVERY successful write sets the key's TTL to its window (EXPIRE key
+    <window>) in the same atomic step. Exact: the newest entry was added at the last
+    write t, so every entry has left the window by t + window - the TTL never deletes
+    an entry that still counts, and the key disappears exactly when it is empty.
+    A rejected request writes nothing and does not extend the TTL; a refund only
+    removes a member and does not touch the TTL.
+  - each key gets its own window's TTL (minute 60 s, hour 3600 s, day 86400 s);
+    lockout / strikes keys keep their own TTLs (12, 28-30)
+  - round the TTL UP to whole seconds (or use PEXPIRE with milliseconds) so a key
+    never expires a fraction early
+  - one clock for scores: Redis's own TIME inside the script, so app servers with
+    slightly different clocks cannot disagree about what has expired
+  - consequence: Redis 7.4+ (HEXPIRE) is no longer required; CLAUDE.md and Decision
+    54 are updated when this is confirmed with the storage code
 ```

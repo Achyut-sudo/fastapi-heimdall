@@ -83,7 +83,7 @@ class PolicyConstants :
 
 class KeyConstants :
 
-    DEFAULT_PREFIX = "rl"
+    DEFAULT_PREFIX = "h_rl"
     JOINER = ":"
     ENDPOINT_CODE_LENGTH = 12
     IDENTITY_HASH_LENGTH = 16
@@ -100,7 +100,36 @@ class LogConstants :
 
     DEFAULT_LOGGER_NAME = "fastapi_heimdall"
 
+class LimitterConstants :
+
+    ENDPOINT_HIDDEN_REQUEST_NAME = "heimdall_request"
+
 
 class LimitContants :
 
-    ENDPOITNT_METHOD_TAG_NAME = F"__{LibraryConstants.LIBRARY_NAME}_limit__"
+    ENDPOINT_METHOD_TAG_NAME = F"__{LibraryConstants.LIBRARY_NAME}_tag__"
+    SCOPE_RECORD_KEY = "fastapi_heimdall"
+
+
+class RateLimitedErrorConstants :
+
+    STATUS_CODE = 429
+    RETRY_AFTER_HEADER = "Retry-After"
+
+    ERROR_KEY = "error"
+    ERROR_DESCRIPTION_KEY = "error_description"
+    RETRY_AFTER_KEY = "retry_after"
+
+    ERROR = "rate_limited"
+    ERROR_DESCRIPTION = "Too many attempts. Please try again later."
+
+
+class MissingIdentityErrorConstants :
+
+    STATUS_CODE = 401
+
+    ERROR_KEY = "error"
+    ERROR_DESCRIPTION_KEY = "error_description"
+
+    ERROR = "identity_missing"
+    ERROR_DESCRIPTION = "The request is missing information required to process it."

@@ -1,19 +1,25 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
+from functools import wraps 
+from typing import TYPE_CHECKING
 
 from fastapi_heimdall.budget import Budget
 from fastapi_heimdall.enums import CountMode
 from fastapi_heimdall.enums import KeyScopes
-from fastapi_heimdall.errors import UnboundEndpointError
-from fastapi_heimdall.contants import KeyConstants, LimitContants
-from fastapi_heimdall.policy_set import PolicySet
-from fastapi_heimdall.statuses import validate_failure_statuses
-from fastapi_heimdall.utils import validate_endpoint_url
-from fastapi_heimdall.utils import validate_http_method
 from fastapi_heimdall.errors import HeimdallRuntimeError
 from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.errors import HeimdallValueError
+from fastapi_heimdall.contants import KeyConstants, LimitContants
+from fastapi_heimdall.policy_set import PolicySet
+from fastapi_heimdall.statuses import validate_failure_statuses
+from fastapi_heimdall.utils import check_exempt_value
+from fastapi_heimdall.utils import validate_endpoint_url
+from fastapi_heimdall.utils import validate_http_method
 
+
+if TYPE_CHECKING:
+
+    from fastapi_heimdall.limiter import RateLimiter
 
 type EndpointExempt = Callable[..., bool] | None | bool
 
@@ -60,33 +66,57 @@ class _Route :
 
 class _Limit(ABC) :
 
-    __slots__ = ("_function", "_qualname", "_exempt", "_routes", "_freezed")
+    __slots__ = ("_limiter","_function", "_qualname", "_exempt", "_routes", "_enabled")
 
-    def __init__(self, function : Callable, exempt : EndpointExempt) -> None :
+    def __init__(self,limiter: RateLimiter, function : Callable, exempt : EndpointExempt) -> None :
+        from fastapi_heimdall.limiter import RateLimiter
+        if not isinstance(limiter,RateLimiter) :
+            raise HeimdallTypeError(f"a limit needs the limiter of type {RateLimiter.__name__}, got {limiter!r}")
         if not callable(function) :
             raise HeimdallTypeError(f"a limit needs the endpoint function, got {function!r}")
-        self._freezed = False
+        self._limiter = limiter
         self._function = function
         self._qualname = f"{function.__module__}.{function.__qualname__}"
-        self._check_exempt(exempt, self.owner)
+        self._check_exempt(exempt)
         self._exempt = exempt
         self._routes : set[_Route] = set()
+        self._enabled = True 
 
-    def freeze(self) -> None :
-        if len(self._routes) == 0 :
-            raise UnboundEndpointError(self.owner)
-        self._freezed = True
-
-    @classmethod
-    def _check_exempt(cls,exempt : object, owner : str) -> None :
-        if exempt is None or exempt is False or callable(exempt) :
-            return
+    def _check_exempt(self, exempt : object) -> None :
         if exempt is True :
-            raise HeimdallTypeError(
-                f"{owner}: exempt=True would switch the limit off; remove the decorator instead"
+            raise HeimdallValueError(
+                f"{self.owner}: exempt=True would switch the limit off; remove the decorator instead"
             )
-        raise HeimdallTypeError(f"{owner}: exempt must be None, False or a callable, got {exempt!r}")
+        check_exempt_value(exempt, self.owner)
+        
+    def _freeze_gaurd(exception_message) :
 
+        def outer_wrapper(func) : 
+
+            @wraps(func)
+            def func_wrapper(self,*args,**kwargs) :
+
+                if self.freezed :
+                    raise HeimdallRuntimeError(f"{self.owner}: {exception_message}")
+
+                return func(self,*args,**kwargs)
+            
+            return func_wrapper
+
+        return outer_wrapper
+
+    @_freeze_gaurd("cannot enable: the limit is frozen after bind")
+    def enable(self) :
+        self._enabled = True
+
+    @_freeze_gaurd("cannot disable: the limit is frozen after bind")
+    def disable(self) :
+        self._enabled = False 
+
+    @property
+    def is_enabled(self) :
+        return self._enabled and self._limiter.is_enabled
+        
     @property
     def function(self) -> Callable :
         return self._function
@@ -101,18 +131,11 @@ class _Limit(ABC) :
 
     @property
     def freezed(self) -> bool :
-        return self._freezed
+        return self._limiter.bound
 
     @property
     def routes(self) -> frozenset[_Route] :
         return frozenset(self._routes)
-
-    def add_route(self, route_template : str, method : str) -> None :
-
-        if self._freezed :
-            raise HeimdallRuntimeError(f"{self.owner}: routes cannot be added after bind")
-
-        self._routes.add(_Route(route_template, method))
 
     @property
     def templates(self) -> frozenset[str] :
@@ -122,6 +145,11 @@ class _Limit(ABC) :
     @property
     def owner(self) -> str :
         return f"endpoint {self._qualname!r}"
+
+    @_freeze_gaurd("cannot add routes: the limit is frozen after bind")
+    def add_route(self, route_template : str, method : str) -> None :
+        self._routes.add(_Route(route_template, method))
+
 
     @property
     @abstractmethod
@@ -147,20 +175,17 @@ class _Limit(ABC) :
     def failure_statuses(self) -> frozenset[int] :
         ...
 
+    @_freeze_gaurd("cannot tag the endpoint: limit has been frozen after bind")
+    def _inject(self) :
 
-    def inject_self(self,) :
-
-        if self._freezed :
-            raise HeimdallRuntimeError(f"{self.owner}: cannot tag the endpoint after bind")
-
-        existing = getattr(self._function, LimitContants.ENDPOITNT_METHOD_TAG_NAME, None)
+        existing = getattr(self._function, LimitContants.ENDPOINT_METHOD_TAG_NAME, None)
         if existing is not None and existing is not self :
             raise HeimdallValueError(
                 f"{self.owner}: already has a rate limit; an endpoint can have only one "
                 f"@rate_limit or @shared_rate_limit decorator"
             )
 
-        object.__setattr__(self._function,LimitContants.ENDPOITNT_METHOD_TAG_NAME,self) 
+        object.__setattr__(self._function,LimitContants.ENDPOINT_METHOD_TAG_NAME,self) 
 
 class _EndpointLimit(_Limit) :
 
@@ -168,13 +193,14 @@ class _EndpointLimit(_Limit) :
 
     def __init__(
         self,
+        limiter : RateLimiter,
         function : Callable,
         policies : PolicySet,
         count : CountMode = CountMode.ALL,
         failure_statuses : Iterable[int] = frozenset({401, 403}),
         exempt : EndpointExempt = None,
     ) -> None :
-        super().__init__(function, exempt)
+        super().__init__(limiter,function, exempt)
         if not isinstance(policies, PolicySet) :
             raise HeimdallTypeError(f"{self.owner}: policies must be a PolicySet, got {type(policies).__name__}")
         if not isinstance(count, CountMode) :
@@ -214,8 +240,8 @@ class _SharedLimit(_Limit) :
 
     __slots__ = ("_budget",)
 
-    def __init__(self, function : Callable, budget : Budget, exempt : EndpointExempt = None) -> None :
-        super().__init__(function, exempt)
+    def __init__(self,limiter : RateLimiter, function : Callable, budget : Budget, exempt : EndpointExempt = None) -> None :
+        super().__init__(limiter,function, exempt)
         if not isinstance(budget, Budget) :
             raise HeimdallTypeError(f"{self.owner}: shared_rate_limit needs a Budget object, got {type(budget).__name__}")
         self._budget = budget

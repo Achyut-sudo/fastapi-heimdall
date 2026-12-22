@@ -2,8 +2,13 @@ from typing import Any
 from typing import TYPE_CHECKING
 
 from fastapi_heimdall.contants import PolicyConstants
+from fastapi_heimdall.contants import RateLimitedErrorConstants
 
 __all__ = [
+    "ExemptResolverError",
+    "RateLimitedError",
+    "DuplicateBudgetNameError",
+    "UnknownBudgetError",
     "ClaimedIdentityLockoutError",
     "DuplicateComponentError",
     "DuplicateComponentNameError",
@@ -59,6 +64,13 @@ class IdentityResolverError(HeimdallError):
     def __init__(self, identity_name: str, detail: str) -> None:
         super().__init__(f"identity resolver {identity_name!r} failed: {detail}")
         self.identity_name = identity_name
+
+
+class ExemptResolverError(HeimdallError):
+    def __init__(self, owner: str, detail: str) -> None:
+        super().__init__(f"{owner}: exempt predicate failed: {detail}")
+        self.owner = owner
+        self.detail = detail
 
 
 class InvalidIdentityResolverError(HeimdallError):
@@ -203,3 +215,60 @@ class UnboundEndpointError(HeimdallRuntimeError):
     def __init__(self, owner: str) -> None:
         super().__init__(f"{owner}: cannot freeze a limit with no routes; bind found no route for this endpoint")
         self.owner = owner
+
+
+class DuplicateBudgetNameError(HeimdallValueError):
+    def __init__(self, name: str, existing: Any, duplicate: Any) -> None:
+        super().__init__(
+            f"budget {name!r} is already registered with another Budget object; "
+            f"create the budget once and pass that same object to every endpoint"
+        )
+        self.name = name
+        self.existing = existing
+        self.duplicate = duplicate
+
+
+class UnknownBudgetError(HeimdallError, KeyError):
+    def __init__(self, name: str, registered: tuple[str, ...]) -> None:
+        known = ", ".join(repr(budget) for budget in registered) or "none"
+        self.message = f"no budget named {name!r} is registered with this limiter; registered: {known}"
+        super().__init__(self.message)
+        self.name = name
+        self.registered = registered
+
+    def __str__(self) -> str:
+        return self.message
+
+
+
+class RateLimitedError(HeimdallError) :
+
+    def __init__(self, retry_after : int | None = None) -> None :
+        if retry_after is not None :
+            if type(retry_after) is not int :
+                raise HeimdallTypeError(f"retry_after must be an int or None, got {retry_after!r}")
+            if retry_after <= 0 :
+                raise HeimdallValueError(f"retry_after must be a positive number of seconds, got {retry_after}")
+        super().__init__(RateLimitedErrorConstants.ERROR_DESCRIPTION)
+        self._status_code = RateLimitedErrorConstants.STATUS_CODE
+        self._retry_after = retry_after
+
+    @property
+    def status_code(self) -> int :
+        return self._status_code
+
+    @property
+    def retry_after(self) -> int | None :
+        return self._retry_after
+
+    @property
+    def details(self) -> dict[str, str | int] :
+
+        details : dict[str, str | int] = {
+            RateLimitedErrorConstants.ERROR_KEY : RateLimitedErrorConstants.ERROR,
+            RateLimitedErrorConstants.ERROR_DESCRIPTION_KEY : RateLimitedErrorConstants.ERROR_DESCRIPTION,
+        }
+        
+        if self._retry_after is not None :
+            details |= {RateLimitedErrorConstants.RETRY_AFTER_KEY : self._retry_after}
+        return details

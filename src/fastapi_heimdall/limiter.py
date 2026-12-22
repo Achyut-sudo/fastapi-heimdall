@@ -1,0 +1,284 @@
+from collections.abc import Callable
+from functools import wraps 
+import inspect
+from types import MappingProxyType
+from typing import Iterable
+
+from fastapi import Request
+from starlette.concurrency import run_in_threadpool
+
+from fastapi_heimdall.budget import Budget
+from fastapi_heimdall.contants import KeyConstants
+from fastapi_heimdall.contants import LimitterConstants
+from fastapi_heimdall.enums import CountMode
+from fastapi_heimdall.errors import DuplicateBudgetNameError
+from fastapi_heimdall.errors import HeimdallTypeError
+from fastapi_heimdall.errors import HeimdallValueError
+from fastapi_heimdall.errors import RateLimitedError
+from fastapi_heimdall.errors import UnknownBudgetError
+from fastapi_heimdall.limits import EndpointExempt
+from fastapi_heimdall.limits import _EndpointLimit
+from fastapi_heimdall.limits import _Limit
+from fastapi_heimdall.limits import _SharedLimit
+from fastapi_heimdall.policy import Policy
+from fastapi_heimdall.policy_set import PolicySet
+from fastapi_heimdall.settings import KeySettings
+from fastapi_heimdall.settings import LogSettings
+from fastapi_heimdall.storage import CheckResult
+from fastapi_heimdall.storage import PolicyCheck
+from fastapi_heimdall.storage import Storage
+from fastapi_heimdall.storage import check_storage
+from fastapi_heimdall.utils import check_exempt_value
+
+__all__ = [
+    "RateLimiter",
+]
+
+
+
+class RateLimiter :
+
+    __slots__ = (
+        "_storage",
+        "_key_settings",
+        "_log_settings",
+        "_default_policy",
+        "_default_budget",
+        "_exempt",
+        "_limits",
+        "__budgets",
+        "__bound",
+        "__enabled"
+    )
+
+    def __init__(
+        self,
+        storage : Storage,
+        *,
+        prefix : str = KeyConstants.DEFAULT_PREFIX,
+        default_budget : Budget | None = None , 
+        default_policy : Policy | None = None,
+        exempt : Callable[..., bool] | None = None,
+        hash_value : bool= True  , 
+        long_keys : bool = False , 
+        logger_name : str | None | bool = None,
+        log_values : bool = False,
+        log_hash_values : bool | None = None,
+    ) -> None :
+        
+        check_storage(storage)
+
+        if default_policy is not None and not isinstance(default_policy, Policy) :
+            raise HeimdallTypeError(f"default_policy must be a Policy or None, got {type(default_policy).__name__}")
+
+        if default_budget is not None and not isinstance(default_budget, Budget) :
+            raise HeimdallTypeError(f"default_budget must be a Budget or None, got {type(default_budget).__name__}")
+
+        check_exempt_value(exempt, "limiter")
+        if exempt is False :
+            raise HeimdallValueError(
+                "limiter: exempt=False is only meaningful on a decorator (no exemption for that "
+                "endpoint); on the limiter, leave exempt=None for no exemption"
+            )
+
+        key_settings = KeySettings(prefix=prefix, long_keys=long_keys, hash_value=hash_value)
+        log_settings = LogSettings(logger_name=logger_name, log_values=log_values, log_hash_values=log_hash_values)
+
+        self._storage = storage
+        self._key_settings = key_settings
+        self._log_settings = log_settings
+        self._default_policy = default_policy
+        self._default_budget = default_budget 
+        self._exempt = exempt
+        self._limits : list[_Limit] = []
+        self.__budgets : dict[str, Budget] = {}
+        self.__bound = False  
+        self.__enabled = True  
+
+        if self._default_budget is not None :
+            self.add_budget(self._default_budget)
+
+    def bind(self) :
+        if self.bound :
+            raise 
+        else :
+            self.__bound=True
+
+    def _bind_guard(func) :
+
+        @wraps(func)
+        def func_wrapper(self,*args,**kwargs) :
+            if self.bound :
+                raise 
+            return func(self,*args,**kwargs)
+
+        return func_wrapper
+
+    @_bind_guard
+    def enable(self) :
+        self.__enabled = True
+
+    @_bind_guard
+    def disable(self) :
+        self.__enabled = False 
+
+    @property
+    def is_enabled(self) :
+        return self.__enabled
+
+    @property
+    def bound(self) :
+        return self.__bound 
+
+    @property
+    def storage(self) -> Storage :
+        return self._storage
+
+    @property
+    def key_settings(self) -> KeySettings :
+        return self._key_settings
+
+    @property
+    def log_settings(self) -> LogSettings :
+        return self._log_settings
+
+    @property
+    def default_policy(self) -> Policy | None :
+        return self._default_policy
+
+    @property
+    def exempt(self) -> Callable[..., bool] | None :
+        return self._exempt
+
+    @property
+    def limits(self) -> tuple[_Limit, ...] :
+        return tuple(self._limits)
+
+    @property
+    def budgets(self) -> MappingProxyType :
+        return MappingProxyType(self.__budgets)
+
+    def __fetch_budget(self, name : str) -> Budget | None :
+
+        return self.__budgets.get(name, None)
+
+    @_bind_guard
+    def add_limit(self, limit : _Limit) :
+        if not isinstance(limit, _Limit) :
+            raise HeimdallTypeError(f"add_limit needs a _Limit object, got {type(limit).__name__}")
+        self._limits.append(limit)
+
+    @_bind_guard
+    def add_budget(self, budget : Budget) -> None :
+        if not isinstance(budget, Budget) :
+            raise HeimdallTypeError(f"add_budget needs a Budget object, got {type(budget).__name__}")
+        existing = self.__fetch_budget(budget.name)
+        if existing is None :
+            self.__budgets[budget.name] = budget
+            return
+        if existing is not budget :
+            raise DuplicateBudgetNameError(budget.name, existing, budget)
+    
+    def get_budget(self, name : str) -> Budget :
+        if type(name) is not str :
+            raise HeimdallTypeError(f"get_budget needs a budget name (str), got {type(name).__name__}")
+        budget = self.__fetch_budget(name)
+        if budget is None :
+            raise UnknownBudgetError(name, tuple(sorted(self.__budgets)))
+        return budget
+
+
+    # decorators 
+
+
+    async def __enforce(self, limit : _Limit, request : Request, endpoint_kwargs : dict) -> None :
+        return None
+
+
+    def __build_wrapper(self, func : Callable, limit : _Limit) -> Callable :
+
+        signature = inspect.signature(func, eval_str=True)
+        parameters = list(signature.parameters.values())
+
+        request_param= None 
+
+        for parameter in parameters : 
+
+            if not inspect.isclass(parameter.annotation) :
+                continue 
+            if not issubclass(parameter.annotation, Request) :
+                continue 
+
+            request_param = parameter
+            break 
+
+        hidden_request = request_name is None
+        if hidden_request :
+            request_name = LimitterConstants.ENDPOINT_HIDDEN_REQUEST_NAME
+            if request_name in signature.parameters :
+                raise HeimdallValueError(
+                    f"{limit.owner}: the parameter name {request_name!r} is reserved by the rate limiter"
+                )
+            hidden = inspect.Parameter(request_name, inspect.Parameter.KEYWORD_ONLY, annotation=Request)
+            position = next(
+                (index for index, parameter in enumerate(parameters) if parameter.kind is inspect.Parameter.VAR_KEYWORD),
+                len(parameters),
+            )
+            parameters.insert(position, hidden)
+
+        is_async = inspect.iscoroutinefunction(func)
+
+        @wraps(func)
+        async def wrapper(*args, **kwargs) :
+            if hidden_request :
+                request = kwargs.pop(request_name)
+            else :
+                request = kwargs[request_name]
+
+            rate_limited = False 
+            if limit.is_enabled() :
+
+                rate_limited =await self.__enforce(limit, request, kwargs)
+
+            if not rate_limited :
+
+                if is_async :
+                    return await func(*args, **kwargs)
+                return await run_in_threadpool(func, *args, **kwargs)
+
+            else :
+                raise RateLimitedError(None)  # none for now will implemetn later 
+            
+
+        wrapper.__signature__ = signature.replace(parameters=parameters)
+        return wrapper
+
+    def rate_limit(self, 
+        *policy : Policy, 
+        count : CountMode = CountMode.ALL,
+        failure_statuses : Iterable[int] = frozenset({401, 403}),
+        exempt : EndpointExempt = None,
+        ) -> _EndpointLimit:
+
+        policy_set = PolicySet(
+            *policy 
+        )
+
+        if exempt is None :
+            exempt = self.exempt 
+
+        def decorator(func) :
+
+            limit = _EndpointLimit(
+                function = function, 
+                policies= policy_set, 
+                count = count, 
+                failure_statuses=failure_statuses, 
+                exempt=exempt
+            )
+
+            limit._inject(self)
+
+            return self.__build_wrapper(func, limit)
+
+        return decorator 
