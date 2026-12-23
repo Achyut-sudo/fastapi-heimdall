@@ -127,6 +127,9 @@ class _Limit(ABC) :
 
     @property
     def exempt(self) -> EndpointExempt :
+
+        if self._exempt is None :
+            return self._limiter.exempt 
         return self._exempt
 
     @property

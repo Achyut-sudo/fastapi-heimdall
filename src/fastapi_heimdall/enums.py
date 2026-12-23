@@ -68,3 +68,9 @@ class KeyScopes(StrEnum) :
 
     ENDPOINT = auto()
     BUDGET = auto()
+
+class ActionKind(StrEnum) :
+
+    REJECT = auto()
+    LOCKOUT = auto()
+    ESCALATE = auto()

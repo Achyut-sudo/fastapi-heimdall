@@ -55,8 +55,10 @@ class Reject(Action):
     __action_name__ : ClassVar[str] = RejectActionConstants.ACTION_NAME
 
 
-@dataclass(frozen=True,slots=True)
-class LockoutAction(Action):
+
+class LockoutAction(Action, ABC):
+
+    report_retry_after : bool
 
     @abstractmethod
     def durations(self) -> list :

@@ -8,10 +8,13 @@ from fastapi import Request
 from starlette.concurrency import run_in_threadpool
 
 from fastapi_heimdall.budget import Budget
+from fastapi_heimdall.checks import PolicyCheck
 from fastapi_heimdall.contants import KeyConstants
 from fastapi_heimdall.contants import LimitterConstants
 from fastapi_heimdall.enums import CountMode
 from fastapi_heimdall.errors import DuplicateBudgetNameError
+from fastapi_heimdall.errors import ExemptResolverError
+from fastapi_heimdall.errors import HeimdallRuntimeError
 from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.errors import HeimdallValueError
 from fastapi_heimdall.errors import RateLimitedError
@@ -19,12 +22,14 @@ from fastapi_heimdall.errors import UnknownBudgetError
 from fastapi_heimdall.limits import EndpointExempt
 from fastapi_heimdall.limits import _EndpointLimit
 from fastapi_heimdall.limits import _Limit
+from fastapi_heimdall.limits import _Route
 from fastapi_heimdall.limits import _SharedLimit
 from fastapi_heimdall.policy import Policy
 from fastapi_heimdall.policy_set import PolicySet
 from fastapi_heimdall.settings import KeySettings
 from fastapi_heimdall.settings import LogSettings
-from fastapi_heimdall.storage import CheckResult
+from fastapi_heimdall.identity import IdentityContext
+from fastapi_heimdall.outcome import _OutcomeRecord
 from fastapi_heimdall.storage import PolicyCheck
 from fastapi_heimdall.storage import Storage
 from fastapi_heimdall.storage import check_storage
@@ -33,6 +38,28 @@ from fastapi_heimdall.utils import check_exempt_value
 __all__ = [
     "RateLimiter",
 ]
+
+
+# def _action_check(action : Action, lockout_key : str | None, strikes_key : str | None) -> ActionCheck :
+#     if isinstance(action, Reject) :
+#         return ActionCheck(ActionKind.REJECT, report_retry_after=False)
+#     if isinstance(action, EscalatingLockout) :
+#         return ActionCheck(
+#             ActionKind.ESCALATE,
+#             lockout_key=lockout_key,
+#             strikes_key=strikes_key,
+#             durations=tuple(action.durations()),
+#             report_retry_after=action.report_retry_after,
+#             reset_after=action.reset_after,
+#         )
+#     if isinstance(action, LockoutAction) :
+#         return ActionCheck(
+#             ActionKind.LOCKOUT,
+#             lockout_key=lockout_key,
+#             durations=tuple(action.durations()),
+#             report_retry_after=action.report_retry_after,
+#         )
+#     raise HeimdallTypeError(f"unsupported action {type(action).__name__}")
 
 
 
@@ -100,7 +127,9 @@ class RateLimiter :
 
     def bind(self) :
         if self.bound :
-            raise 
+            raise HeimdallRuntimeError(
+                "the rate limiter is already bound; fastapi_heimdall.bind(app) can be called only once per limiter"
+            )
         else :
             self.__bound=True
 
@@ -109,7 +138,7 @@ class RateLimiter :
         @wraps(func)
         def func_wrapper(self,*args,**kwargs) :
             if self.bound :
-                raise 
+                raise HeimdallRuntimeError(f"cannot call {func.__name__}(): the rate limiter is frozen after bind")
             return func(self,*args,**kwargs)
 
         return func_wrapper
@@ -190,9 +219,67 @@ class RateLimiter :
 
     # decorators 
 
+    def __build_checks(self, limit : _Limit, route : _Route, ctx : IdentityContext) -> tuple[PolicyCheck, ...] :
+        return tuple(
+            PolicyCheck.new(
+                route=route, 
+                key_settings = self.key_settings, 
+                policy=policy, 
+                limit=limit,
+                ctx=ctx
+            )
+            for policy in limit.policies
+        )
+        
+    async def __is_exempt(self, limit : _Limit, ctx : IdentityContext) -> bool :
+        exempt = limit.exempt
+        if exempt is None or exempt is False :
+            return False
+        try :
+            result = exempt(ctx)
+            if inspect.isawaitable(result) :
+                result = await result
+        except Exception as exc :
+            raise ExemptResolverError(limit.owner, repr(exc)) from exc
+        if type(result) is not bool :
+            raise ExemptResolverError(limit.owner, f"must return True or False, got {type(result).__name__}")
+        return result
 
     async def __enforce(self, limit : _Limit, request : Request, endpoint_kwargs : dict) -> None :
-        return None
+        if not self.bound :
+            raise HeimdallRuntimeError(
+                f"{limit.owner}: is rate-limited but was never bound; call fastapi_heimdall.bind(app) "
+                f"after including the routers"
+            )
+
+        route = _Route(request.scope["route"].path, request.method)
+        ctx = IdentityContext(request=request, endpoint_kwargs=endpoint_kwargs, route_path=route.endpoint_url)
+
+        record = _OutcomeRecord.extract(request.scope, strict=False)
+
+        if record is None :
+            raise HeimdallRuntimeError(
+                f"{limit.owner}: the rate limiter's outcome middleware is missing from this app; "
+                f"call fastapi_heimdall.bind(app) after including the routers"
+            )
+
+        record.set_exemption(exempted := await self.__is_exempt(limit, ctx))
+
+        if exempted :
+            return None 
+
+        checks = self.__build_checks(limit, route, ctx)
+        result = await self._storage.check_and_record(checks, record.request_id)
+        if not result.allowed :
+            raise RateLimitedError(result.retry_after)
+
+        record.fill(
+            checks=checks,
+            count=limit.count,
+            failure_statuses=limit.failure_statuses,
+            storage=self._storage,
+            logger=self._log_settings.logger,
+        )
 
 
     def __build_wrapper(self, func : Callable, limit : _Limit) -> Callable :
@@ -212,6 +299,7 @@ class RateLimiter :
             request_param = parameter
             break 
 
+        request_name = request_param.name if request_param is not None else None
         hidden_request = request_name is None
         if hidden_request :
             request_name = LimitterConstants.ENDPOINT_HIDDEN_REQUEST_NAME
@@ -235,19 +323,12 @@ class RateLimiter :
             else :
                 request = kwargs[request_name]
 
-            rate_limited = False 
-            if limit.is_enabled() :
+            if limit.is_enabled :
+                await self.__enforce(limit, request, kwargs)
 
-                rate_limited =await self.__enforce(limit, request, kwargs)
-
-            if not rate_limited :
-
-                if is_async :
-                    return await func(*args, **kwargs)
-                return await run_in_threadpool(func, *args, **kwargs)
-
-            else :
-                raise RateLimitedError(None)  # none for now will implemetn later 
+            if is_async :
+                return await func(*args, **kwargs)
+            return await run_in_threadpool(func, *args, **kwargs)
             
 
         wrapper.__signature__ = signature.replace(parameters=parameters)
@@ -258,27 +339,61 @@ class RateLimiter :
         count : CountMode = CountMode.ALL,
         failure_statuses : Iterable[int] = frozenset({401, 403}),
         exempt : EndpointExempt = None,
-        ) -> _EndpointLimit:
+        ) -> Callable :
 
-        policy_set = PolicySet(
-            *policy 
-        )
-
-        if exempt is None :
-            exempt = self.exempt 
+        if len(policy) == 0 :
+            if self._default_policy is None :
+                raise HeimdallValueError("rate_limit() needs at least one policy, or a default_policy on the limiter")
+            policy_set = PolicySet(self._default_policy)
+        else:
+            policy_set = PolicySet(
+                *policy 
+            )
 
         def decorator(func) :
 
             limit = _EndpointLimit(
-                function = function, 
+                limiter=self , 
+                function = func, 
                 policies= policy_set, 
                 count = count, 
                 failure_statuses=failure_statuses, 
                 exempt=exempt
             )
-
-            limit._inject(self)
-
+            limit._inject()
+            self.add_limit(limit)
             return self.__build_wrapper(func, limit)
 
         return decorator 
+
+    def shared_rate_limit(self,
+        budget : Budget | None = None , 
+        exempt : EndpointExempt = None,
+        ) -> Callable :
+
+            using_default_budget = False
+
+            if  budget is None :
+                if self._default_budget is None :
+                    raise HeimdallValueError("shared_rate_limit() needs a budget, or a default_budget on the limiter")
+
+                using_default_budget = True 
+                budget = self._default_budget
+
+            def decorator(func) :
+    
+                limit = _SharedLimit(
+                    limiter=self , 
+                    function = func, 
+                    budget=budget, 
+                    exempt=exempt
+                )
+                limit._inject()
+                self.add_limit(limit)
+
+                if not using_default_budget  :
+                    self.add_budget(budget)
+
+                return self.__build_wrapper(func, limit)
+    
+            return decorator 

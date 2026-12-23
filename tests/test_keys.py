@@ -1,0 +1,182 @@
+import re
+
+import pytest
+from starlette.requests import Request
+
+from fastapi_heimdall import RateLimiter
+from fastapi_heimdall.actions import EscalatingLockout, ExponentialLockoutMode, Lockout
+from fastapi_heimdall.budget import Budget
+from fastapi_heimdall.checks import CheckResult
+from fastapi_heimdall.identity import IP, Identity, IdentityContext
+from fastapi_heimdall.keys import PolicyKeys, endpoint_route_hash, identity_hash
+from fastapi_heimdall.limits import _EndpointLimit, _Route, _SharedLimit
+from fastapi_heimdall.policy import Policy
+from fastapi_heimdall.policy_set import PolicySet
+from fastapi_heimdall.rules import DayRule, HourRule, MinuteRule
+from fastapi_heimdall.settings import KeySettings
+
+ESCALATING = EscalatingLockout(base=60, mode=ExponentialLockoutMode(2), max=480, reset_after=3600)
+USER = Identity.from_header("X-User", shared=False, claimed=False)
+TEMPLATE = "/users/{user_id}"
+ROUTE = _Route(TEMPLATE, "GET")
+
+
+class FakeStorage:
+    async def check_and_record(self, checks, request_id):
+        return CheckResult(True)
+
+    async def settle(self, checks, request_id, *, refund, reset): ...
+
+    async def unlock(self, keys): ...
+
+    async def flush(self, prefix): ...
+
+
+async def endpoint(): ...
+
+
+def context(ip="1.2.3.4", user=b"alice", endpoint_kwargs=None):
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/users/7",
+            "headers": [(b"x-user", user)],
+            "client": (ip, 5000),
+            "query_string": b"",
+            "path_params": {},
+        }
+    )
+    return IdentityContext(request=request, endpoint_kwargs=endpoint_kwargs or {}, route_path=TEMPLATE)
+
+
+def endpoint_limit(policy):
+    limit = _EndpointLimit(RateLimiter(FakeStorage()), endpoint, PolicySet(policy))
+    limit.add_route(TEMPLATE, "GET")
+    return limit
+
+
+def build(policy, key_settings=None, ctx=None, limit=None):
+    return PolicyKeys.new(ROUTE, key_settings or KeySettings(), policy, limit or endpoint_limit(policy), ctx or context())
+
+
+class TestHashes:
+    def test_endpoint_route_hash_is_12_hex_and_stable(self):
+        code = endpoint_route_hash(TEMPLATE)
+        assert re.fullmatch(r"[0-9a-f]{12}", code)
+        assert endpoint_route_hash(TEMPLATE) == code
+        assert endpoint_route_hash("/users") != code
+
+    @pytest.mark.parametrize("template", ["users", 5, None])
+    def test_endpoint_route_hash_needs_a_template(self, template):
+        with pytest.raises(ValueError, match="route template must be a str starting with '/'"):
+            endpoint_route_hash(template)
+
+    def test_identity_hash_is_16_hex(self):
+        assert re.fullmatch(r"[0-9a-f]{16}", identity_hash("7[1.2.3.4]"))
+        assert identity_hash("7[1.2.3.4]") != identity_hash("7[1.2.3.5]")
+
+
+class TestLayout:
+    def test_endpoint_key(self):
+        keys = build(Policy(IP, MinuteRule(5)))
+        code = endpoint_route_hash(TEMPLATE)
+        assert keys.rules == (f"h_rl:{code}:{{r[ip]:{identity_hash('7[1.2.3.4]')}}}:minute",)
+
+    def test_template_braces_never_reach_the_key(self):
+        key = build(Policy(IP, MinuteRule(5))).rules[0]
+        assert "user_id" not in key
+        assert key.count("{") == 1 and key.count("}") == 1
+
+    def test_template_is_hashed_with_long_keys_too(self):
+        key = build(Policy(IP, MinuteRule(5)), KeySettings(long_keys=True)).rules[0]
+        assert key.startswith(f"h_rl:{endpoint_route_hash(TEMPLATE)}:{{request_based[ip]:")
+
+    def test_budget_scope_is_readable(self):
+        policy = Policy(IP, MinuteRule(5))
+        limit = _SharedLimit(RateLimiter(FakeStorage()), endpoint, Budget("auth", policy))
+        assert build(policy, limit=limit).rules[0].startswith("h_rl:budget[auth]:{r[ip]:")
+
+    def test_prefix_comes_from_the_settings(self):
+        assert build(Policy(IP, MinuteRule(5)), KeySettings(prefix="app")).rules[0].startswith("app:")
+
+    def test_composite_identity(self):
+        key = build(Policy(IP | USER, MinuteRule(5))).rules[0]
+        assert "{r[header.x-user]|r[ip]:" in key
+
+    def test_same_display_name_different_kind_gives_different_keys(self):
+        by_request = build(Policy(IP, MinuteRule(5))).rules[0]
+        by_argument = build(
+            Policy(IP.from_argument("ip"), MinuteRule(5)), ctx=context(endpoint_kwargs={"ip": "1.2.3.4"})
+        ).rules[0]
+        assert "{r[ip]:" in by_request and "{a[ip]:" in by_argument
+        assert by_request != by_argument
+
+    def test_different_callers_get_different_keys(self):
+        policy = Policy(IP, MinuteRule(5))
+        assert build(policy).rules != build(policy, ctx=context(ip="5.6.7.8")).rules
+        assert build(policy).rules == build(policy, ctx=context()).rules
+
+
+class TestParts:
+    def test_reject_has_only_rule_keys(self):
+        keys = build(Policy(IP, HourRule(20), MinuteRule(5)))
+        assert [key.rsplit(":", 1)[1] for key in keys.rules] == ["minute", "hour"]
+        assert keys.day_rule_key is None
+        assert keys.lockout is None
+        assert keys.strikes is None
+
+    def test_lockout_has_a_lockout_key(self):
+        keys = build(Policy(IP, DayRule(100), on_limit_exceeded=Lockout(900)))
+        assert [key.rsplit(":", 1)[1] for key in keys.rules] == ["day"]
+        assert keys.lockout.endswith(":lockout")
+        assert keys.strikes is None
+
+    def test_escalate_has_lockout_and_strikes_keys(self):
+        keys = build(Policy(IP, MinuteRule(5), on_limit_exceeded=ESCALATING))
+        assert keys.lockout.endswith(":lockout")
+        assert keys.strikes.endswith(":strikes")
+
+    def test_all_keys_share_one_hash_tag(self):
+        keys = build(Policy(IP, MinuteRule(5), HourRule(20), on_limit_exceeded=ESCALATING))
+        tags = {re.search(r"\{[^}]*\}", key).group() for key in keys.keys.values()}
+        assert len(tags) == 1
+
+    def test_keys_are_read_only(self):
+        keys = build(Policy(IP, MinuteRule(5)))
+        with pytest.raises(TypeError):
+            keys.keys["x"] = "y"
+
+
+class TestArguments:
+    def test_raw_values_are_refused_for_now(self):
+        with pytest.raises(ValueError, match="hash_value=False .* is not supported yet"):
+            build(Policy(IP, MinuteRule(5)), KeySettings(hash_value=False))
+
+    def test_route_must_be_served_by_the_endpoint(self):
+        policy = Policy(IP, MinuteRule(5))
+        with pytest.raises(ValueError, match="is not served at"):
+            PolicyKeys.new(_Route("/other", "GET"), KeySettings(), policy, endpoint_limit(policy), context())
+
+    @pytest.mark.parametrize(
+        ("argument", "message"),
+        [
+            ("route", "route must be a _Route, got str"),
+            ("key_settings", "key_settings must be a KeySettings, got str"),
+            ("policy", "policy must be a Policy, got str"),
+            ("limit", "limit must be a _Limit, got str"),
+            ("ctx", "ctx must be an IdentityContext, got str"),
+        ],
+    )
+    def test_argument_types(self, argument, message):
+        policy = Policy(IP, MinuteRule(5))
+        arguments = {
+            "route": ROUTE,
+            "key_settings": KeySettings(),
+            "policy": policy,
+            "limit": endpoint_limit(policy),
+            "ctx": context(),
+        }
+        arguments[argument] = "wrong"
+        with pytest.raises(TypeError, match=message):
+            PolicyKeys.new(**arguments)

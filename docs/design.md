@@ -265,6 +265,19 @@ publishable on its own. An app uses it like any third-party library.
                       one sorted set per rule key instead of hashes with HEXPIRE;
                       expired entries removed by score; TTL refreshed to the window
                       on every write; Redis 7.4+ no longer needed.
+  Decision 60 (new) - the limiter hands the storage PLAIN DATA (RuleCheck, ActionCheck,
+                      PolicyCheck), never Policy objects; randomness is drawn by the
+                      limiter; settle replaces refund + reset (one atomic call).
+  Updated for 60    - Decisions 13D, 54.
+  Decision 61 (new) - the checks live in checks.py and are named "...Check"; one class
+                      per rule window and per action kind; PolicyCheck holds the
+                      policy's PolicyKeys and hands out keys by reference;
+                      PolicyCheck.new builds a check.
+  Updated for 61    - Decision 60.
+  Decision 62 (new) - endpoint templates are always hashed in keys, budget names stay
+                      readable; the scope comes from limit.scope_value(route);
+                      long_keys never changes the scope.
+  Updated for 62    - Decision 50.
 ```
 
 ## CORE CONCEPTS
@@ -1403,6 +1416,8 @@ sent, Decision 24):
        for each policy with reset_on_success=True -> DEL its rule hashes + strikes key
   3. Steps 1 and 2 run as ONE atomic call (no read-then-decide inside, so MULTI/EXEC
      is enough; or a small Lua script, same style as the before-step).
+     (Decision 60: this is Storage.settle(checks, request_id, refund=..., reset=...);
+      the outcome middleware calls it once, and skips it when there is nothing to do)
   4. Call fails -> log a warning, response unchanged (13D).
   Rejected requests (429) never reach this step: nothing was written for them.
 
@@ -3985,9 +4000,11 @@ DECIDED: C - KeySettings, in settings.py (no limiter import):
     structure characters ("{", "}", ":", "|", "["), so the unhashed form needs an
     encoding (e.g. percent-encoding) to keep keys readable and the hash tag intact;
     keys grow with the values; values (tokens, emails) become visible in Redis.
-  keys.py builds every key of a request from (settings, limit, route template, ctx):
-  scope from the limit (49), key part from policy.identity_key_name(settings.use_code),
-  the value part per request, suffixes in builder order (_PoliyKeyOrders).
+  keys.py builds every key of a request from (route, settings, policy, limit, ctx):
+  scope from limit.scope_value(route) (49, 62), key part from
+  policy.key_by.key_name(settings.use_code), the value part per request, suffixes in
+  builder order (_PoliyKeyOrders). Until the unhashed encoding is decided,
+  hash_value=False is refused with an error when keys are built.
 ```
 
 ## DECISION 51: How does the library log?
@@ -4201,6 +4218,8 @@ DECIDED: B.
               # the atomic check-then-write; allowed / rejected + retry_after
         async def refund(request_keys, request_id) -> None        # count=FAILURES (24)
         async def reset(request_keys) -> None                     # reset_on_success
+        (REVISED by Decision 60: refund and reset are ONE method, settle; the
+         arguments are plain-data PolicyCheck objects - see 60)
         async def unlock(keys) -> None                            # Decision 45
         async def flush(prefix) -> None                           # development
   (exact signatures: when the storage layer is built)
@@ -4683,4 +4702,163 @@ PLANNED: B.
     slightly different clocks cannot disagree about what has expired
   - consequence: Redis 7.4+ (HEXPIRE) is no longer required; CLAUDE.md and Decision
     54 are updated when this is confirmed with the storage code
+```
+
+## DECISION 60: What does the limiter hand the storage, and what does it get back?
+
+```text
+Problem: the storage methods need exact arguments. A first version passed Policy
+  objects (the storage would read policy.rules and policy.on_limit_exceeded).
+
+Options:
+  A) Pass Policy objects
+  B) Pass plain data prepared by the limiter
+
+Pros / Cons:
+  Policy (A)       - every storage depends on the policy / action classes and must
+                     compute durations, jitter and escalation steps itself
+                   - randomness (RandomLockout, jitter) is drawn per call: every storage
+                     would have to repeat that logic correctly
+  Plain data (B)   + the storage only counts and stores - a dumb, atomic counter
+                   + exactly what the Lua script needs (KEYS + JSON ARGV, Decision 2):
+                     RedisStorage just serialises it
+                   + a custom storage needs no knowledge of policies, actions or jitter
+                   + all rate-limiting logic stays in one place, the library
+
+DECIDED: B. (REVISED by Decision 61: the check classes live in checks.py, keys are
+  held once per policy in PolicyKeys, and there is one class per rule window and per
+  action kind. The shape below is the current one.)
+
+  Rule checks: MinuteRuleCheck(limit) / HourRuleCheck(limit) / DayRuleCheck(limit)
+    limit   the rule's limit (positive int)
+    window  property: the window in SECONDS (60 / 3600 / 86400)
+
+  Action checks (one class per kind, each carrying exactly its own fields):
+    RejectActionCheck()
+    LockoutActionCheck(durations, report_retry_after=True)
+        durations  exactly one, already drawn (RandomLockout is a LOCKOUT)
+    EscalateActionCheck(durations, reset_after, report_retry_after=True)
+        durations  one per strike step, jitter applied, already drawn
+    kind    property: ActionKind.REJECT / LOCKOUT / ESCALATE (enums.py)
+
+  PolicyCheck(keys, rules, action, reset_on_success=False)
+    keys    the policy's PolicyKeys (keys.py)
+    rules   tuple of rule checks, at least one, at most one per window; sorted
+            into minute -> hour -> day order
+    action  an action check
+    checked: the keys match the rules and the action exactly (a lockout needs a
+             lockout key, an escalate also a strikes key, a reject neither)
+    reset_on_success  lets the outcome record pick the policies to reset
+
+  CheckResult(allowed, retry_after=None)
+    allowed      True = within every limit AND recorded; False = rejected, nothing
+                 written
+    retry_after  only for a rejection, only if that policy reports it (20B); with
+                 several policies rejecting, the LONGEST reported lockout (11)
+    later, additively: per-rule usage for RateLimitInfo (parked) as a new optional
+    field - existing storages keep working
+
+  Storage (Protocol):
+    check_and_record(checks, request_id) -> CheckResult
+        atomic, all-or-nothing for all policies (2): a lockout key exists -> reject;
+        any rule at its limit (after removing expired entries) -> reject and apply
+        that policy's action (lockout from durations / a strike and its step);
+        otherwise add request_id to every rule key, refreshing each key's TTL to its
+        window (59) -> allowed
+    settle(checks, request_id, *, refund, reset) -> None
+        the after-phase as ONE atomic call (13D): refund=True removes request_id from
+        every rule key of checks; reset deletes the rule keys and strikes keys of
+        those policies (the reset_on_success ones, on success only)
+        - replaces the separate refund / reset of Decision 54, which could leave a
+          partial after-phase (refunded but not reset, or the other way round)
+    unlock(keys) -> None       delete lockout (and strikes) keys (45, after v1)
+    flush(prefix) -> None      delete everything under the prefix (dev / tests)
+    check_storage / is_storage require these four methods.
+
+  The limiter builds one PolicyCheck per policy with PolicyCheck.new (61); the Policy
+  object never reaches the storage. The storage uses its OWN clock (Redis TIME, or
+  time.time() in memory) - the limiter never sends timestamps (59).
+  The request id is created by the limiter once per request and used for both
+  check_and_record and settle; its format (secrets.token_urlsafe(16), Decisions 5C /
+  32, or UUIDv7) is still open.
+```
+
+## DECISION 61: How do the checks hold their keys, and what are they called?
+
+```text
+Problem: Decision 60 copied every key into its check (a key per rule check, the
+  lockout and strikes keys in the action check). keys.py already builds all keys of
+  a policy as one PolicyKeys, in one fixed order.
+
+Options:
+  A) Copy each key into its rule / action check   - Decision 60 as first written
+  B) Keep PolicyKeys whole: PolicyCheck holds it; the rule and action checks hold
+     only their metadata, and PolicyCheck hands out each key by reference
+
+Pros / Cons:
+  Copy (A)        + every check is complete on its own
+                  - the keys are spread over several objects; their order for the
+                    Lua script (KEYS) has to be rebuilt by every storage
+  Reference (B)   + the keys are built and kept in ONE place, in ONE order;
+                    script_keys gives the Lua KEYS directly
+                  + the checks only describe limits and actions
+                  - a storage must ask PolicyCheck for a key; it never reads the
+                    private lookup (_PoliyKeyOrders) itself
+
+DECIDED: B, in checks.py (storage.py keeps only the Storage protocol):
+  - Names end in "Check" (not "Dto"): they are what the storage must check and
+    record for a request, and match check_and_record and CheckResult.
+  - One class per rule window (MinuteRuleCheck / HourRuleCheck / DayRuleCheck) and
+    one per action kind (RejectActionCheck / LockoutActionCheck /
+    EscalateActionCheck); each kind has exactly its own fields, so an invalid
+    combination cannot be built. Shapes in Decision 60.
+  - PolicyCheck helpers for storages: rule_key(rule), rule_keys (the same order as
+    rules), lockout_key, strikes_key, script_keys (every key in key order: minute,
+    hour, day, lockout, strikes).
+  - PolicyCheck.new(route, key_settings, policy, limit, ctx) builds a check: the keys
+    through PolicyKeys.new, the rule checks from policy.rules, the action check from
+    policy.on_limit_exceeded (durations drawn here, once per request). The limiter
+    calls it once per policy of the limit.
+```
+
+## DECISION 62: What scope goes into a key?
+
+```text
+Problem: a key holds the scope of its limit - the endpoint's route template, or the
+  budget name. Templates are written by the app and can contain the key's own
+  structure characters: "{" "}" in path parameters (/users/{user_id}), ":" in
+  converters (/files/{path:path}). With long_keys, a readable template was considered
+  (e.g. endpoint[<template>]).
+
+Options:
+  A) Endpoint templates always hashed, budget names readable
+  B) Readable templates with long_keys (endpoint[<template>])
+  C) Both hashed
+
+Pros / Cons:
+  Always hashed (A)  + no template character can reach the key; fixed length
+                     + budget names are safe as they are: check_name allows only
+                       A-Z a-z 0-9 _ . - (max 64), and budget[ never looks like
+                       a 12-hex code
+                     - the endpoint is not readable in Redis
+  Readable (B)       - the brackets only label the template, they do not protect it:
+                       the first {...} becomes the Redis Cluster hash tag (all
+                       callers of an endpoint on one slot), ":" shifts the sections
+                     - safe only with an encoding, the same open question as
+                       hash_value=False (50)
+  Both hashed (C)    - budget keys lose readability for nothing
+
+DECIDED: A.
+  - The scope comes from limit.scope_value(route): the raw template for an endpoint,
+    budget[<name>] for a budget (49). keys.py hashes only the endpoint template
+    (endpoint_route_hash: 12 hex); the budget scope is used as it is.
+  - long_keys switches only the identity kind words (48B); it never changes the scope.
+  - Rule keys end in the window name (:minute, :hour, :day).
+  - A Reject policy has no lockout key; after switching a policy from Lockout to
+    Reject, an existing lock is no longer honoured.
+  - OPEN: whether the scope stays outside the hash tag braces
+    (<prefix>:<scope>:{<key part>:<hash>}:<suffix>, as built now) or moves inside
+    (8A); it decides how Redis Cluster spreads keys.
+  - Planned after v1: a debugging helper that maps an endpoint code back to its
+    template (every template is known at bind).
 ```

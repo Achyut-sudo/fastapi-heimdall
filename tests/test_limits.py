@@ -2,22 +2,34 @@ from http import HTTPMethod
 
 import pytest
 
+from fastapi_heimdall import RateLimiter
 from fastapi_heimdall.budget import Budget
+from fastapi_heimdall.checks import CheckResult
 from fastapi_heimdall.contants import LimitContants
 from fastapi_heimdall.enums import CountMode, KeyScopes
-from fastapi_heimdall.errors import (
-    HeimdallError,
-    HeimdallRuntimeError,
-    InvalidFailureStatusError,
-    UnboundEndpointError,
-)
+from fastapi_heimdall.errors import HeimdallError, HeimdallRuntimeError, InvalidFailureStatusError
 from fastapi_heimdall.identity import IP
 from fastapi_heimdall.limits import _EndpointLimit, _Route, _SharedLimit
 from fastapi_heimdall.policy import Policy
 from fastapi_heimdall.policy_set import PolicySet
 from fastapi_heimdall.rules import MinuteRule
 
-TAG = LimitContants.ENDPOITNT_METHOD_TAG_NAME
+TAG = LimitContants.ENDPOINT_METHOD_TAG_NAME
+
+
+class FakeStorage:
+    async def check_and_record(self, checks, request_id):
+        return CheckResult(True)
+
+    async def settle(self, checks, request_id, *, refund, reset): ...
+
+    async def unlock(self, keys): ...
+
+    async def flush(self, prefix): ...
+
+
+def make_limiter(**kwargs):
+    return RateLimiter(FakeStorage(), **kwargs)
 
 
 def make_function(name="endpoint"):
@@ -28,12 +40,24 @@ def make_function(name="endpoint"):
     return endpoint
 
 
-def endpoint_limit(function=None, **kwargs):
-    return _EndpointLimit(function or make_function(), PolicySet(Policy(IP, MinuteRule(5))), **kwargs)
+def endpoint_limit(function=None, limiter=None, **kwargs):
+    return _EndpointLimit(
+        limiter or make_limiter(), function or make_function(), PolicySet(Policy(IP, MinuteRule(5))), **kwargs
+    )
 
 
-def shared_limit(function=None, name="auth", **kwargs):
-    return _SharedLimit(function or make_function(), Budget(name, Policy(IP, MinuteRule(5))), **kwargs)
+def shared_limit(function=None, name="auth", limiter=None, **kwargs):
+    return _SharedLimit(
+        limiter or make_limiter(), function or make_function(), Budget(name, Policy(IP, MinuteRule(5))), **kwargs
+    )
+
+
+def frozen_limit():
+    limiter = make_limiter()
+    limit = endpoint_limit(limiter=limiter)
+    limit.add_route("/items", "GET")
+    limiter.bind()
+    return limit
 
 
 class TestRoute:
@@ -104,6 +128,12 @@ class TestEndpointLimit:
         assert limit.routes == frozenset()
         assert limit.templates == frozenset()
         assert limit.freezed is False
+        assert limit.is_enabled is True
+
+    @pytest.mark.parametrize("limiter", [None, "limiter", object()])
+    def test_needs_a_rate_limiter(self, limiter):
+        with pytest.raises(TypeError, match="a limit needs the limiter of type RateLimiter"):
+            _EndpointLimit(limiter, make_function(), PolicySet(Policy(IP, MinuteRule(5))))
 
     def test_count_failures(self):
         limit = endpoint_limit(count=CountMode.FAILURES, failure_statuses={401})
@@ -112,7 +142,7 @@ class TestEndpointLimit:
 
     def test_policies_must_be_a_policy_set(self):
         with pytest.raises(TypeError, match="policies must be a PolicySet"):
-            _EndpointLimit(make_function(), [Policy(IP, MinuteRule(5))])
+            _EndpointLimit(make_limiter(), make_function(), [Policy(IP, MinuteRule(5))])
 
     @pytest.mark.parametrize("count", ["failures", 1, None])
     def test_count_must_be_count_mode(self, count):
@@ -126,7 +156,7 @@ class TestEndpointLimit:
 
     def test_function_must_be_callable(self):
         with pytest.raises(TypeError, match="needs the endpoint function"):
-            _EndpointLimit("not a function", PolicySet(Policy(IP, MinuteRule(5))))
+            _EndpointLimit(make_limiter(), "not a function", PolicySet(Policy(IP, MinuteRule(5))))
 
     def test_identity_equality(self):
         first, second = endpoint_limit(), endpoint_limit()
@@ -136,10 +166,22 @@ class TestEndpointLimit:
 
 
 class TestExempt:
-    @pytest.mark.parametrize("exempt", [None, False, lambda ctx: True])
+    @pytest.mark.parametrize("exempt", [False, lambda ctx: True])
     def test_allowed_values(self, exempt):
         assert endpoint_limit(exempt=exempt).exempt is exempt
         assert shared_limit(exempt=exempt).exempt is exempt
+
+    def test_none_inherits_the_limiters_exempt(self):
+        def staff(ctx):
+            return True
+
+        limiter = make_limiter(exempt=staff)
+        assert endpoint_limit(limiter=limiter).exempt is staff
+        assert shared_limit(limiter=limiter).exempt is staff
+
+    def test_false_overrides_the_limiters_exempt(self):
+        limiter = make_limiter(exempt=lambda ctx: True)
+        assert endpoint_limit(limiter=limiter, exempt=False).exempt is False
 
     def test_true_is_a_wrong_value(self):
         with pytest.raises(ValueError, match="exempt=True would switch the limit off; remove the decorator instead"):
@@ -151,6 +193,28 @@ class TestExempt:
     def test_other_types_are_refused(self, exempt):
         with pytest.raises(TypeError, match="exempt must be None or a callable"):
             shared_limit(exempt=exempt)
+
+
+class TestEnable:
+    def test_disable_and_enable_the_limit(self):
+        limit = endpoint_limit()
+        limit.disable()
+        assert limit.is_enabled is False
+        limit.enable()
+        assert limit.is_enabled is True
+
+    def test_disabled_limiter_disables_its_limits(self):
+        limiter = make_limiter()
+        limit = endpoint_limit(limiter=limiter)
+        limiter.disable()
+        assert limit.is_enabled is False
+
+    def test_no_switching_after_bind(self):
+        limit = frozen_limit()
+        with pytest.raises(HeimdallRuntimeError, match="cannot enable: the limit is frozen after bind"):
+            limit.enable()
+        with pytest.raises(HeimdallRuntimeError, match="cannot disable: the limit is frozen after bind"):
+            limit.disable()
 
 
 class TestRoutes:
@@ -179,6 +243,12 @@ class TestRoutes:
     def test_invalid_route_is_refused(self):
         with pytest.raises(ValueError):
             endpoint_limit().add_route("/items", "GE T")
+
+    def test_no_routes_after_bind(self):
+        limit = frozen_limit()
+        assert limit.freezed is True
+        with pytest.raises(HeimdallRuntimeError, match="cannot add routes: the limit is frozen after bind"):
+            limit.add_route("/items", "POST")
 
 
 class TestScopeValue:
@@ -214,7 +284,7 @@ class TestScopeValue:
 class TestSharedLimit:
     def test_counting_comes_from_the_budget(self):
         budget = Budget("auth", Policy(IP, MinuteRule(5)), count=CountMode.FAILURES, failure_statuses={401})
-        limit = _SharedLimit(make_function(), budget)
+        limit = _SharedLimit(make_limiter(), make_function(), budget)
         assert limit.budget is budget
         assert limit.policies is budget.policies
         assert limit.count is CountMode.FAILURES
@@ -223,48 +293,25 @@ class TestSharedLimit:
     @pytest.mark.parametrize("budget", ["auth", None, PolicySet(Policy(IP, MinuteRule(5)))])
     def test_needs_a_budget_object(self, budget):
         with pytest.raises(TypeError, match="needs a Budget object"):
-            _SharedLimit(make_function(), budget)
+            _SharedLimit(make_limiter(), make_function(), budget)
 
 
-class TestFreeze:
-    def test_freeze_after_routes(self):
-        limit = endpoint_limit()
-        limit.add_route("/items", "GET")
-        limit.freeze()
-        assert limit.freezed is True
+class TestInject:
+    def test_tag_name(self):
+        assert TAG == "__heimdall_tag__"
 
-    def test_freeze_without_routes(self):
-        limit = endpoint_limit(function=make_function("orphan"))
-        with pytest.raises(UnboundEndpointError) as info:
-            limit.freeze()
-        assert info.value.owner == limit.owner
-        assert isinstance(info.value, RuntimeError)
-        assert isinstance(info.value, HeimdallRuntimeError)
-
-    def test_no_routes_after_freeze(self):
-        limit = endpoint_limit()
-        limit.add_route("/items", "GET")
-        limit.freeze()
-        with pytest.raises(RuntimeError, match="routes cannot be added after bind"):
-            limit.add_route("/items", "POST")
-
-
-class TestInjectSelf:
     def test_tags_the_function(self):
         function = make_function()
         limit = endpoint_limit(function)
         assert not hasattr(function, TAG)
-        limit.inject_self()
+        limit._inject()
         assert getattr(function, TAG) is limit
-
-    def test_tag_name(self):
-        assert TAG == "__heimdall_limit__"
 
     def test_same_limit_twice_is_harmless(self):
         function = make_function()
         limit = shared_limit(function)
-        limit.inject_self()
-        limit.inject_self()
+        limit._inject()
+        limit._inject()
         assert getattr(function, TAG) is limit
 
     def test_failed_validation_leaves_no_tag(self):
@@ -272,20 +319,17 @@ class TestInjectSelf:
         with pytest.raises(TypeError):
             endpoint_limit(function, count="bad")
         with pytest.raises(TypeError):
-            _SharedLimit(function, "auth")
+            _SharedLimit(make_limiter(), function, "auth")
         assert not hasattr(function, TAG)
 
     def test_second_limit_on_one_function_is_refused(self):
         function = make_function()
         first = endpoint_limit(function)
-        first.inject_self()
+        first._inject()
         with pytest.raises(ValueError, match="already has a rate limit"):
-            shared_limit(function).inject_self()
+            shared_limit(function)._inject()
         assert getattr(function, TAG) is first
 
-    def test_no_tagging_after_freeze(self):
-        limit = endpoint_limit()
-        limit.add_route("/items", "GET")
-        limit.freeze()
-        with pytest.raises(RuntimeError, match="cannot tag the endpoint after bind"):
-            limit.inject_self()
+    def test_no_tagging_after_bind(self):
+        with pytest.raises(HeimdallRuntimeError, match="cannot tag the endpoint: limit has been frozen after bind"):
+            frozen_limit()._inject()
