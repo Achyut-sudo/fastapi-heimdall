@@ -9,6 +9,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from fastapi_heimdall.contants import LimitContants
 from fastapi_heimdall.enums import CountMode
 from fastapi_heimdall.errors import HeimdallRuntimeError
+from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.settings import LoggerLike
 from fastapi_heimdall.storage import PolicyCheck, Storage
 _SERVER_ERROR = 500
@@ -49,7 +50,7 @@ class _OutcomeRecord :
 
     def set_exemption(self, status : bool) :
         if not isinstance(status,bool) :
-            raise 
+            raise HeimdallTypeError(f"exemption status must be a bool, got {status!r}")
         self.exempted = status
 
     def must_refund(self, status : int) -> bool :

@@ -278,6 +278,10 @@ publishable on its own. An app uses it like any third-party library.
                       readable; the scope comes from limit.scope_value(route);
                       long_keys never changes the scope.
   Updated for 62    - Decision 50.
+  Decision 63 (new) - only Storage (a Protocol) and the error classes are open for
+                      subclassing; every other class is @typing.final, opened later
+                      only when needed.
+  Updated for 63    - Decision 55.
 ```
 
 ## CORE CONCEPTS
@@ -4273,7 +4277,8 @@ Pros / Cons:
 DECIDED: A.
   - every non-public attribute and method: one leading underscore
   - @typing.final on classes not meant for subclassing (RateLimiter, Policy, Budget,
-    PolicySet, ...)
+    PolicySet, ...); which classes are open is settled by Decision 63 (only Storage
+    and the error classes)
   - mechanical refactor (mainly Policy, RateLimiter, identity, _Route); parked with
     the naming refactor (display_name / label, MissingIdentity -> MissingIdentityError)
     until the non-Redis core is stable
@@ -4861,4 +4866,43 @@ DECIDED: A.
     (8A); it decides how Redis Cluster spreads keys.
   - Planned after v1: a debugging helper that maps an endpoint code back to its
     template (every template is known at bind).
+```
+
+## DECISION 63: Which library classes may an app subclass?
+
+```text
+Problem: Python lets any class be subclassed. A subclass depends on internals
+  (private attributes, __post_init__ checks, slot layouts) and can bypass
+  validation, so every class that is open becomes something to keep stable.
+
+Options:
+  A) Everything open (the Python default)
+  B) Closed with @typing.final, extension points documented
+  C) Blocked at runtime (__init_subclass__ raises outside the library)
+  D) Everything closed, no extension points
+
+Pros / Cons:
+  Open (A)      - every internal becomes a promise; subclasses can skip validation
+  final (B)     + Pylance / pyright / mypy flag a subclass in the app's own editor
+                + nothing blocked at runtime: tests and mocks keep working
+                + the usual Python convention (Decision 55)
+  Runtime (C)   + a hard guarantee
+                - unusual in Python; breaks mocking and test doubles; code per class
+  Closed (D)    - would also close Storage, which must stay open (54)
+
+  Every intended extension already works without inheritance: a custom store
+  through the Storage protocol (54), a custom identity through
+  Identity(name, resolver), exemptions through any exempt callable (47).
+
+DECIDED: closed for now with @typing.final (B), except:
+  - Storage: a Protocol; any class with its four methods is a storage (54, 60)
+  - the error classes: subclassing an exception is harmless, and the library raises
+    and catches its own errors by their exact classes
+  Everything else is final: RateLimiter, Policy, PolicySet, Budget, the rules, the
+  actions (LockoutAction too), Identity, the settings classes.
+  - Opening a class in a later version breaks nothing; closing one later would, so
+    classes start closed and are opened when there is a need.
+  - LockoutAction is not an extension point, so its report_retry_after is only
+    declared (an annotation for the type checker), not an abstract property.
+  - Applied together with the Decision 55 refactor (parked).
 ```
