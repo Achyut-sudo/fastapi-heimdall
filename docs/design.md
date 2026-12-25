@@ -69,7 +69,8 @@ publishable on its own. An app uses it like any third-party library.
   Updated for 18A   - Decisions 9, 11, 18.
   Decision 19 (new) - endpoint part of every key = 12-hex SHA-256 code of the route's
                       URL template; found by a tag on the decorated function and a
-                      discovery step (limiter.bind(app)) at startup; no HTTP method in
+                      discovery step (bind, now fastapi_heimdall.bind(app): 58A, 64)
+                      at startup; no HTTP method in
                       the key; startup checks (duplicates, code collisions, decorated
                       but not routed); error if the limiter is used before bind.
   Updated for 19    - Decisions 5D, 6, 8A, 9C, 9D, 11 (key layout).
@@ -131,7 +132,8 @@ publishable on its own. An app uses it like any third-party library.
   Decision 31 (new) - IdentityContext has no policy_name: identity resolution is
                       policy-agnostic; one context per request, shared by all policies.
   Updated for 31    - Decision 9A.
-  Decision 32 (new) - request id = secrets.token_urlsafe(16): 128 random bits in 22
+  Decision 32 (new) - request id = secrets.token_urlsafe(16) (later revised to
+                      uuid7().hex, see "Updated (request id)"): 128 random bits in 22
                       bytes (base64url); fixed by the library, not configurable.
   Updated for 32    - Decisions 5C, 24.
   Decision 33 (new) - identity internals: Identity = sorted tuple of internal components
@@ -282,6 +284,14 @@ publishable on its own. An app uses it like any third-party library.
                       subclassing; every other class is @typing.final, opened later
                       only when needed.
   Updated for 63    - Decision 55.
+  Updated (request id) - uuid7().hex replaces secrets.token_urlsafe(16); Decisions 5C,
+                      24, 32, 60.
+  Decision 64 (new) - bind(app) only prepares the app; binding runs at startup
+                      (lifespan) or on the first request; one walk finds every endpoint
+                      on every FastAPI version, in Starlette's matching order; a request
+                      finds its full path through its route object; one route under two
+                      paths is a bind problem.
+  Updated for 64    - Decisions 24, 58A, 58D.
 ```
 
 ## CORE CONCEPTS
@@ -479,7 +489,7 @@ Options:
   A) HLEN + 1
   B) max + 1
   C) Unique id (UUID or timestamp + random; format decided later:
-     secrets.token_urlsafe(16), see Decision 32)
+     uuid7().hex, see Decision 32)
 
 Pros / Cons:
   HLEN + 1   - BUG: old fields expire, HLEN drops, the new name collides with a
@@ -493,8 +503,8 @@ Pros / Cons:
 DECIDED: Unique id.
   One id per request, shared by every rule hash of every policy of the decorator.
   It also lets the after-phase take exactly this request back (refund, Decision 13).
-  Format: secrets.token_urlsafe(16) (Decision 32). "uuid" / "request uuid" elsewhere
-  in this document means this id.
+  Format: uuid7().hex (Decision 32, revised). "uuid" / "request uuid" elsewhere in this
+  document means this id.
 ```
 
 ## DECISION 5D: Which windows are allowed, and how do they appear in the key?
@@ -1864,9 +1874,11 @@ DECIDED: C - tag + discovery, endpoint part = short hash of the URL template.
      leak memory). The tag is for matching only; it NEVER goes into a Redis key
      (a new tag is made on every start).
 
-  2. Discovery (startup): limiter.bind(app), called once after ALL routers are included,
-     at module level, before the first request (it also installs the outcome
-     middleware, Decision 24). For every route of the app, find the tag on route.endpoint, unwrapping in this order
+  2. Discovery (startup): fastapi_heimdall.bind(app) (REVISED by Decisions 58A and 64;
+     first limiter.bind(app) after all routers), called once at module level, before
+     the app starts and after every app.add_middleware(...); the discovery itself runs
+     at startup or on the first request (64). bind also installs the outcome
+     middleware (Decision 24). For every route of the app, find the tag on route.endpoint, unwrapping in this order
      (with a depth limit):
        - tag directly on the object   (plain function; a function decorated by another
                                        decorator that used functools.wraps, which copies
@@ -1926,7 +1938,7 @@ DECIDED: C - tag + discovery, endpoint part = short hash of the URL template.
   The limiter's defaults (prefix, default policy) are part of initialisation.
   default_policy is optional (Decision 27).
   Created at import time, so routers can use @limiter.rate_limit(...) (Decision 21).
-  Then, once all routers are included: limiter.bind(app) (Decision 19).
+  Then, once per app: fastapi_heimdall.bind(app) (Decisions 19, 58A, 64).
 ```
 
 ### 20B: What does a rejected request look like?
@@ -2029,7 +2041,7 @@ DECIDED: A - methods of the limiter.
   @limiter.shared_rate_limit(auth)
   async def forgot_password(...): ...
 
-  limiter.bind(app)                         (after all routers are included)
+  fastapi_heimdall.bind(app)                (after every app.add_middleware; 58A, 64)
   Elsewhere in this document "@rate_limit" is short for @limiter.rate_limit.
 ```
 
@@ -2169,25 +2181,31 @@ Pros / Cons:
 
 DECIDED: E - outcome middleware.
 
-  Installed by limiter.bind(app) (app.add_middleware), never by the app itself.
-  Starlette puts the newest middleware outermost:
+  Installed by fastapi_heimdall.bind(app) (app.add_middleware) at the moment bind is
+  CALLED, never by the app itself (REVISED by Decision 64; first limiter.bind(app)).
+  bind adds two middlewares: the lazy-bind middleware first, then this one, so this one
+  is outermost. Starlette puts the newest middleware outermost:
     ServerErrorMiddleware        (Starlette's own; cannot be outside it - fine, see below)
       OutcomeMiddleware          <- the library's: the last one before the client
-        app middlewares added before bind
-          ExceptionMiddleware
-            router -> route -> wrapper -> endpoint
+        lazy-bind middleware     <- the library's: binds on the first request if
+                                    lifespan did not run (64)
+          app middlewares added before bind
+            ExceptionMiddleware
+              router -> route -> wrapper -> endpoint
   Pure ASGI middleware (not BaseHTTPMiddleware).
 
   Hand-over between wrapper and middleware (the ASGI scope):
     The server creates ONE scope dict per request; every layer receives that same dict;
     the wrapper reaches it through request.scope (hidden Request, Decision 22).
-    1. Middleware, on the way in: creates an empty record, puts it in
-       scope["fastapi_heimdall"], keeps its own reference to it.
-    2. Wrapper, after an ALLOWED before-step: fills the record:
-         request id (secrets.token_urlsafe(16), Decisions 5C / 32)
-         the exact rule hash keys written (all policies)
-         count, failure_statuses
-         the keys to reset for each policy with reset_on_success (rule hashes + strikes)
+    1. Middleware, on the way in: creates a record, puts it in
+       scope["fastapi_heimdall"], keeps its own reference to it. The record is created
+       with the request id (uuid7().hex, Decision 32).
+    2. Wrapper: marks whether the request is exempt (an exempt request is never
+       counted, and its after-phase does nothing); after an ALLOWED before-step it
+       fills the record:
+         the checks sent to the storage (the PolicyChecks of all policies, Decision 61)
+         count, failure_statuses, the storage and the logger
+         the checks to reset on success: the policies with reset_on_success
     3. Middleware, on the way out: reads its OWN reference (correct even if a layer
        in between shallow-copies the scope: the copy holds the same record object).
        Empty record -> not a limited request (or rejected with 429) -> nothing to do.
@@ -2205,11 +2223,13 @@ DECIDED: E - outcome middleware.
   adds no latency to the response. Best effort, as in 13D.
 
   Startup checks:
-    bind after the middleware stack was built (first ASGI call, lifespan included)
-      -> Starlette refuses add_middleware -> clear error: call bind at module level
-         after all include_router calls, not inside lifespan
-    On its first call, the middleware checks it is still the outermost user middleware
-    (app.user_middleware[0]); a middleware added after bind -> error.
+    bind called after the app started (its middleware stack was built, lifespan
+    included) -> HeimdallRuntimeError "bind(app) must be called before the application
+    starts (outside of lifespan or startup events)."
+    When the middleware stack is built (startup, or the first request), the middleware
+    checks it is still the outermost user middleware (app.user_middleware[0]); a
+    middleware added after bind -> error. So bind must still come after every
+    app.add_middleware(...); routers may be included after it (64).
 ```
 
 ## DECISION 25: How are the 429 and the 401 produced?
@@ -2559,12 +2579,19 @@ Pros / Cons:
                         - 11 bytes more per entry than token_urlsafe(8)
   token_urlsafe(6)      - 48 bits: ~1 in 55,000 chance at 100,000 entries; too small
 
-DECIDED: secrets.token_urlsafe(16).
+DECIDED (first): secrets.token_urlsafe(16).
   128 random bits, 22 characters = 22 bytes per entry, secure random source.
   Fewer characters than any hex form, and full 128-bit randomness: no realistic limit
   comes anywhere near a collision.
+
+REVISED (chosen while writing the outcome record): uuid7().hex (Python 3.14 stdlib).
+  - 74 random bits even in the worst case (all ids in one millisecond): collisions
+    become likely only near 1.4e11 live entries in ONE bucket, and a bucket never holds
+    more entries than its rule's limit (Decision 7)
+  - time-ordered, and shows the creation time
+  - cost: 32 bytes per entry instead of 22 (the table above)
   Fixed by the library, not configurable: users gain nothing noticeable and could pick
-  an unsafe length.
+  an unsafe format.
 ```
 
 ## DECISION 33: How are identities built inside?
@@ -4451,24 +4478,32 @@ Pros / Cons:
                       switch off on purpose)
 
 DECIDED: B.
-  fastapi_heimdall.bind(app, *, strict=True)  - exported from the root (53)
+  fastapi_heimdall.bind(app, strict=True)  - exported from the root (53)
   strict DEFAULTS TO TRUE (revised): configuration problems fail at startup by
   default; the legitimate exceptions (conditional routes, a partial test app) opt out
   with bind(app, strict=False), which turns them into warnings
-  - one call per app, after all routers are included
+  - one call per app. REVISED by Decision 64: bind(app) only prepares the app; the
+    binding itself (walk, checks, freeze) runs at startup (lifespan) or, if lifespan
+    does not run, on the first request. So bind may come before the routers are
+    included; it must still come after every app.add_middleware(...) (24). A second
+    bind(app) call is a no-op.
   - each limit gets a back-reference to its limiter (set by the decorator), so bind
     reaches each limiter's settings, budgets and enabled state
-  - strict per call (49, 57): unbound limits, shadowed duplicate routes and the budget
-    conflicts of 58C -> one error listing all of them (True, default) or warnings
-    (False)
+  - strict per call (49, 57): identity arguments missing from an endpoint's signature,
+    unbound limits, shadowed duplicate routes, a route reachable under two paths (64)
+    and the budget conflicts of 58C -> one HeimdallRuntimeError listing all of them
+    (True, default) or one RuntimeWarning per problem (False). A failed binding is not
+    recorded, so it runs again on the next attempt
   - the safety net stays (57): if bind is never called, a rate-limited endpoint fails
     loudly on its first request
   - ONE APP PER LIMITER (a permanent rule, not a v1 restriction): a limiter - and
     every endpoint it decorates - belongs to the first app it is bound to. A later
-    bind that finds an endpoint of an already-bound limiter raises:
-      "limiter (prefix 'rl') is already bound to another app; a limiter and the
-       endpoints it decorates belong to one app. Use separate limiters (and
-       separately decorated endpoints) per app."
+    bind that finds an endpoint of an already-bound limiter raises (in both strict
+    modes):
+      "limiter (RateLimiter(prefix='rl', ...)) is already bound to another app; a
+       limiter and the endpoints it decorates belong to one app. Use separate limiters
+       (and separately decorated endpoints) per app. or bind has been called on this
+       app (...) multiple times"
     Why: a limiter is configuration for one app. Sharing one across two binds breaks
     in two ways - the second bind cannot add routes to an already-bound limiter, and
     the unbound check of the first bind reports endpoints that only the second app
@@ -4483,6 +4518,8 @@ DECIDED: B.
   - bind walks into mounted sub-apps (app.mount("/admin", admin_app)): a Mount's
     routes are part of the same bind, with the mount path as the template prefix
     (/admin/users) - a mounted sub-app belongs to the same app for the limiter.
+    It also walks into included routers on every FastAPI version, and in Starlette's
+    matching order (64).
 ```
 
 ### 58B: Can the library tell whether two storages are the same store?
@@ -4594,8 +4631,10 @@ DECIDED: B.
       * disable() / enable() may be called any number of times before bind; the LAST
         call before bind wins - the state at bind is what counts. To keep a limiter
         off, the last call before bind must be disable()
-      * after bind both raise HeimdallRuntimeError ("limiter configuration is frozen
-        after bind")
+      * after bind both raise HeimdallRuntimeError ("cannot call disable(): the rate
+        limiter is frozen after bind", and the same for enable())
+      * "bind" here is the moment binding RUNS: at startup or on the first request,
+        not the bind(app) line (64). Calls between bind(app) and startup still count
       * enabled: a read-only property with the current state
       * enable() is kept although limiters start enabled: the pair reads naturally
         and lets configuration code state both outcomes explicitly
@@ -4610,13 +4649,18 @@ DECIDED: B.
     Options considered: any time (per process, inconsistent across workers) / before
     bind only (CHOSEN) / any time but documented as per process (the trap remains)
   - bind still binds a disabled limiter's endpoints (routes, freeze, signature checks)
-    and logs every disabled limiter ("limiter disabled: N endpoints run without
+    and logs a warning, through the limiter's logger, for every disabled limiter
+    ("limiter disabled: N endpoint(s) run without limits (RateLimiter(...))") and every
+    disabled limit of an enabled limiter ("endpoint '...': limit disabled, runs without
     limits") - an intentional gap stays visible; enabling later cannot reveal hidden
     configuration errors
   - the safety net is not affected: a disabled endpoint was bound, so it never raises
     "never bound"
-  - the wrapper asks "is this limit active?" in ONE place (a small _is_active(limit),
-    in v1 just the limiter's enabled flag), so finer switches can be added there later
+  - the wrapper asks "is this limit active?" in ONE place (limit.is_enabled: the
+    limit's own flag AND its limiter's), so finer switches can be added there later.
+    The limit's own switch (_Limit.enable() / disable(), frozen after bind like the
+    limiter's) is internal; the public per-endpoint switch is the planned
+    disable_endpoint below
 
   Finer switches - PLANNED, after v1:
     limiter.disable_endpoint(route_template) / limiter.enable_endpoint(route_template)
@@ -4783,9 +4827,8 @@ DECIDED: B. (REVISED by Decision 61: the check classes live in checks.py, keys a
   The limiter builds one PolicyCheck per policy with PolicyCheck.new (61); the Policy
   object never reaches the storage. The storage uses its OWN clock (Redis TIME, or
   time.time() in memory) - the limiter never sends timestamps (59).
-  The request id is created by the limiter once per request and used for both
-  check_and_record and settle; its format (secrets.token_urlsafe(16), Decisions 5C /
-  32, or UUIDv7) is still open.
+  The request id is created once per request, with the request's outcome record (24),
+  and used for both check_and_record and settle; its format is uuid7().hex (32).
 ```
 
 ## DECISION 61: How do the checks hold their keys, and what are they called?
@@ -4905,4 +4948,109 @@ DECIDED: closed for now with @typing.final (B), except:
   - LockoutAction is not an extension point, so its report_retry_after is only
     declared (an annotation for the type checker), not an abstract property.
   - Applied together with the Decision 55 refactor (parked).
+```
+
+## DECISION 64: When does binding run, and how does a request find its route?
+
+```text
+Problem: bind (58A) did its work at the line where it was called, so it had to come
+  after every include_router and mount; called earlier, it silently missed endpoints.
+  Separately, a request must find the full path bind stored for its route, but inside
+  a mount (every FastAPI version) and inside an included router (FastAPI 0.137+)
+  request.scope["route"].path does not hold the full path (/users/{id} instead of
+  /admin/users/{id}).
+```
+
+### 64A: When binding runs
+
+```text
+Options:
+  A) At the bind(app) line (58A as first written)
+  B) In the app's lifespan only
+  C) bind(app) prepares; the binding runs at startup (lifespan), or on the first
+     request when lifespan does not run
+
+Pros / Cons:
+  Line (A)      - must come after every include_router / mount
+  Lifespan (B)  + routers may be added after bind
+                - lifespan does not always run (TestClient without "with", servers run
+                  with lifespan off): the app would never be bound
+  Both (C)      + routers may be added after bind
+                + works without lifespan
+                - without lifespan, a strict configuration error surfaces on the first
+                  request (and on every request until it is fixed), not at startup
+
+DECIDED: C. bind(app, strict=True):
+  - refuses an app that already started ("bind(app) must be called before the
+    application starts (outside of lifespan or startup events).")
+  - wraps app.router.lifespan_context: binding runs before the app's own lifespan
+  - adds the lazy-bind middleware (binds on an http / websocket request if binding has
+    not completed), then the outcome middleware (24) - both at the bind(app) line,
+    since middleware cannot be added after the app starts. So bind must still come
+    after every app.add_middleware(...)
+  - module-level app states (two WeakSets, no strong references to apps): "bind
+    called" and "binding complete". bind(app) on an app already prepared or bound is a
+    no-op; a binding that completed is never repeated (restarts, later requests); a
+    binding that failed is not recorded, so it runs again
+  - the binding is fully synchronous, so two first requests cannot both run it
+  Binding, in order: one app per limiter (58A, an error in both strict modes) -> attach
+  every route -> signature checks -> unbound limits -> shadowed routes -> budget
+  conflicts (58C) -> the strict error or the warnings -> freeze the limiters -> log the
+  disabled ones (58D) -> mark the app bound.
+```
+
+### 64B: Finding every endpoint (the walk)
+
+```text
+  FastAPI stores included routers in two ways:
+    up to 0.136   include_router copies each route (APIRoute, full path) into app.routes
+    0.137+        include_router adds one internal _IncludedRouter object; its
+                  effective_route_contexts() gives each route with its full path
+
+DECIDED: one walk for both:
+  - a route with effective_route_contexts() -> each context's original route, with
+    the context's full path; any other route -> itself, with its path
+  - a Mount -> its routes, with the mount path as prefix, walked IN PLACE of the mount
+    (depth-first): the walk follows Starlette's matching order, so "only the first one
+    ever receives requests" (shadowed routes) names the endpoint that really answers
+  - only Route objects (APIRoute included) are rate-limited endpoints; Host routes and
+    websocket routes are not walked
+  Checked on every FastAPI minor release from 0.100 to 0.168: direct routes,
+  add_api_route / add_route, several methods, path converters, nested routers, the
+  same router under two prefixes, mounted FastAPI / Starlette apps and Routers, mounts
+  three levels deep, a root mount, custom route classes.
+  Risk: effective_route_contexts belongs to a private FastAPI class; a test binds an
+  included-router endpoint, so a rename shows up as a failing test.
+```
+
+### 64C: How a request finds its full path
+
+```text
+Options:
+  A) Rebuild the path from the request (root_path, mount prefixes)
+  B) Remember, at bind, the full path of each route OBJECT and look it up by the
+     request's route object
+
+Pros / Cons:
+  Rebuild (A)  - depends on scope keys that differ across Starlette versions; repeats
+                 work bind already did, on every request
+  Lookup (B)   + the request's route object is the same object the walk found
+                 (checked on 0.100, 0.136, 0.137, 0.168)
+               + one dict lookup per request, nothing to rebuild or validate
+
+DECIDED: B.
+  - each limit keeps {(id(route), method): _Route(full_path, method, route)}; the key
+    uses id() because Starlette routes are not hashable
+  - the _Route keeps a reference to the route object, so the route stays alive and its
+    id cannot be reused by another object; _Route equality and hash still use only the
+    path and the method
+  - __enforce: limit.contains_route(request.scope["route"], request.method) gives the
+    stored _Route; not a Starlette route, or a route bind never saw -> a
+    HeimdallRuntimeError
+  - ONE ROUTE UNDER TWO PATHS: on FastAPI 0.137+, a router included twice under two
+    prefixes serves both paths through one route object, so the paths cannot be told
+    apart at request time. bind reports it as a problem ("GET is reachable under two
+    paths through one route (/v1/shared and /v2/shared); include the router once"):
+    an error, or with strict=False a warning - then both paths share one counter.
+    Up to FastAPI 0.136 the two paths are two route objects and are counted separately.
 ```

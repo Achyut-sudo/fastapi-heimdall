@@ -1,4 +1,9 @@
+import inspect
+import threading
+
 import pytest
+from fastapi import FastAPI, Request
+from _client import make_client
 
 from fastapi_heimdall import RateLimiter
 from fastapi_heimdall.budget import Budget
@@ -10,6 +15,9 @@ from fastapi_heimdall.errors import (
 from fastapi_heimdall.identity import IP
 from fastapi_heimdall.policy import Policy
 from fastapi_heimdall.rules import MinuteRule
+from fastapi_heimdall.binding import bind
+from fastapi_heimdall.errors import ExemptResolverError, HeimdallRuntimeError
+from fastapi_heimdall.limits import _EndpointLimit, _SharedLimit
 from fastapi_heimdall.settings import KeySettings, LogSettings
 from fastapi_heimdall.storage import CheckResult
 
@@ -172,3 +180,208 @@ class TestBudgets:
         first.add_budget(budget())
         assert dict(second.budgets) == {}
         second.add_budget(budget())
+
+
+POLICY = Policy(IP, MinuteRule(5))
+
+
+class CountingStorage(FakeStorage):
+    def __init__(self):
+        self.calls = 0
+
+    async def check_and_record(self, checks, request_id):
+        self.calls += 1
+        return CheckResult(True)
+
+
+def serve(limiter, endpoint, path="/x"):
+    app = FastAPI()
+    app.add_api_route(path, endpoint, methods=["GET"])
+    bind(app)
+    return make_client(app, raise_server_exceptions=False)
+
+
+class TestDecorators:
+    def test_rate_limit_registers_an_endpoint_limit(self):
+        limiter = RateLimiter(FakeStorage())
+
+        @limiter.rate_limit(POLICY)
+        async def endpoint(): ...
+
+        assert len(limiter.limits) == 1
+        assert isinstance(limiter.limits[0], _EndpointLimit)
+        assert list(limiter.limits[0].policies) == [POLICY]
+
+    def test_rate_limit_uses_the_default_policy(self):
+        limiter = RateLimiter(FakeStorage(), default_policy=POLICY)
+
+        @limiter.rate_limit()
+        async def endpoint(): ...
+
+        assert len(limiter.limits[0].policies) == 1
+
+    def test_rate_limit_needs_a_policy_or_a_default(self):
+        with pytest.raises(ValueError, match="rate_limit\\(\\) needs at least one policy, or a default_policy"):
+            RateLimiter(FakeStorage()).rate_limit()
+
+    def test_shared_rate_limit_registers_the_limit_and_the_budget(self):
+        limiter = RateLimiter(FakeStorage())
+
+        @limiter.shared_rate_limit(budget())
+        async def endpoint(): ...
+
+        assert isinstance(limiter.limits[0], _SharedLimit)
+        assert list(limiter.budgets) == ["auth"]
+
+    def test_shared_rate_limit_uses_the_default_budget(self):
+        default = budget("default")
+        limiter = RateLimiter(FakeStorage(), default_budget=default)
+
+        @limiter.shared_rate_limit()
+        async def endpoint(): ...
+
+        assert limiter.limits[0].budget is default
+
+    def test_shared_rate_limit_needs_a_budget_or_a_default(self):
+        with pytest.raises(ValueError, match="needs a budget, or a default_budget"):
+            RateLimiter(FakeStorage()).shared_rate_limit()
+
+    def test_stacked_decorators_are_refused_and_not_registered(self):
+        limiter = RateLimiter(FakeStorage())
+
+        async def endpoint(): ...
+
+        wrapped = limiter.rate_limit(POLICY)(endpoint)
+        with pytest.raises(ValueError, match="already has a rate limit"):
+            limiter.rate_limit(POLICY)(wrapped)
+        assert len(limiter.limits) == 1
+
+    def test_wrapper_keeps_the_name_and_signature(self):
+        limiter = RateLimiter(FakeStorage())
+
+        async def login(username: str, request: Request): ...
+
+        wrapped = limiter.rate_limit(POLICY)(login)
+        assert wrapped.__name__ == "login"
+        assert list(inspect.signature(wrapped).parameters) == ["username", "request"]
+
+    def test_hidden_request_parameter_is_added_when_missing(self):
+        limiter = RateLimiter(FakeStorage())
+
+        async def login(username: str): ...
+
+        wrapped = limiter.rate_limit(POLICY)(login)
+        assert list(inspect.signature(wrapped).parameters) == ["username", "heimdall_request"]
+
+    def test_reserved_parameter_name_is_refused(self):
+        limiter = RateLimiter(FakeStorage())
+
+        async def login(heimdall_request: str): ...
+
+        with pytest.raises(ValueError, match="is reserved by the rate limiter"):
+            limiter.rate_limit(POLICY)(login)
+
+
+class TestSwitchesAndFreeze:
+    def test_disable_and_enable_before_bind(self):
+        limiter = RateLimiter(FakeStorage())
+        limiter.disable()
+        assert limiter.is_enabled is False
+        limiter.enable()
+        assert limiter.is_enabled is True
+
+    def test_frozen_after_bind(self):
+        limiter = RateLimiter(FakeStorage())
+        limiter.bind()
+        for method, name in [(limiter.disable, "disable"), (limiter.enable, "enable")]:
+            with pytest.raises(HeimdallRuntimeError, match=f"cannot call {name}\\(\\): the rate limiter is frozen after bind"):
+                method()
+        with pytest.raises(HeimdallRuntimeError, match="already bound"):
+            limiter.bind()
+
+    def test_repr(self):
+        limiter = RateLimiter(FakeStorage(), prefix="app")
+        assert repr(limiter).startswith("RateLimiter(prefix='app', storage=")
+        assert repr(limiter).endswith("enabled=True, bound=False)")
+
+
+class TestEndpointCalls:
+    def test_async_endpoint_is_counted(self):
+        storage = CountingStorage()
+        limiter = RateLimiter(storage)
+
+        @limiter.rate_limit(POLICY)
+        async def endpoint():
+            return {"ok": True}
+
+        assert serve(limiter, endpoint).get("/x").json() == {"ok": True}
+        assert storage.calls == 1
+
+    def test_sync_endpoint_runs_in_a_thread(self):
+        limiter = RateLimiter(CountingStorage())
+        main_thread = threading.get_ident()
+
+        @limiter.rate_limit(POLICY)
+        def endpoint():
+            return {"same_thread": threading.get_ident() == main_thread}
+
+        assert serve(limiter, endpoint).get("/x").json() == {"same_thread": False}
+
+    def test_endpoint_receives_its_arguments_and_request(self):
+        limiter = RateLimiter(CountingStorage())
+
+        @limiter.rate_limit(POLICY)
+        async def endpoint(name: str, request: Request):
+            return {"name": name, "path": request.url.path}
+
+        assert serve(limiter, endpoint).get("/x", params={"name": "a"}).json() == {"name": "a", "path": "/x"}
+
+
+class TestExemptCalls:
+    @pytest.mark.parametrize("kind", ["sync", "async", "async_callable"])
+    def test_every_kind_of_exempt_skips_counting(self, kind):
+        async def async_exempt(ctx):
+            return True
+
+        class AsyncCallable:
+            async def __call__(self, ctx):
+                return True
+
+        exempt = {"sync": lambda ctx: True, "async": async_exempt, "async_callable": AsyncCallable()}[kind]
+        storage = CountingStorage()
+        limiter = RateLimiter(storage, exempt=exempt)
+
+        @limiter.rate_limit(POLICY)
+        async def endpoint():
+            return {}
+
+        assert serve(limiter, endpoint).get("/x").status_code == 200
+        assert storage.calls == 0
+
+    def test_false_result_is_counted(self):
+        storage = CountingStorage()
+        limiter = RateLimiter(storage, exempt=lambda ctx: False)
+
+        @limiter.rate_limit(POLICY)
+        async def endpoint():
+            return {}
+
+        serve(limiter, endpoint).get("/x")
+        assert storage.calls == 1
+
+    @pytest.mark.parametrize(
+        ("exempt", "message"),
+        [(lambda ctx: 1, "must return True or False, got int"), (lambda ctx: 1 / 0, "ZeroDivisionError")],
+    )
+    def test_bad_exempt_raises_exempt_resolver_error(self, exempt, message):
+        limiter = RateLimiter(CountingStorage(), exempt=exempt)
+
+        @limiter.rate_limit(POLICY)
+        async def endpoint():
+            return {}
+
+        app = FastAPI()
+        app.add_api_route("/x", endpoint, methods=["GET"])
+        bind(app)
+        with pytest.raises(ExemptResolverError, match=message):
+            make_client(app).get("/x")

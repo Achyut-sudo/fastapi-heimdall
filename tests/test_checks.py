@@ -1,6 +1,7 @@
 from types import MappingProxyType
 
 import pytest
+from fastapi.routing import APIRoute
 from starlette.requests import Request
 
 from fastapi_heimdall import RateLimiter
@@ -70,7 +71,7 @@ ROUTE = _Route("/login", "POST")
 
 def endpoint_limit(policy):
     limit = _EndpointLimit(RateLimiter(FakeStorage()), endpoint, PolicySet(policy))
-    limit.add_route("/login", "POST")
+    limit.add_routes("/login", APIRoute("/login", endpoint, methods=["POST"]))
     return limit
 
 

@@ -1,6 +1,7 @@
 import re
 
 import pytest
+from fastapi.routing import APIRoute
 from starlette.requests import Request
 
 from fastapi_heimdall import RateLimiter
@@ -52,7 +53,7 @@ def context(ip="1.2.3.4", user=b"alice", endpoint_kwargs=None):
 
 def endpoint_limit(policy):
     limit = _EndpointLimit(RateLimiter(FakeStorage()), endpoint, PolicySet(policy))
-    limit.add_route(TEMPLATE, "GET")
+    limit.add_routes(TEMPLATE, APIRoute(TEMPLATE, endpoint, methods=["GET"]))
     return limit
 
 

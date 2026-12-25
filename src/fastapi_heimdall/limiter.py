@@ -6,6 +6,7 @@ from typing import Iterable
 
 from fastapi import Request
 from starlette.concurrency import run_in_threadpool
+from starlette.routing import Route
 
 from fastapi_heimdall.budget import Budget
 from fastapi_heimdall.checks import PolicyCheck
@@ -124,6 +125,12 @@ class RateLimiter :
 
         if self._default_budget is not None :
             self.add_budget(self._default_budget)
+
+    def __repr__(self) -> str :
+        return (
+            f"RateLimiter(prefix={self._key_settings.prefix!r}, storage={self._storage!r}, "
+            f"enabled={self.is_enabled}, bound={self.bound})"
+        )
 
     def bind(self) :
         if self.bound :
@@ -252,7 +259,22 @@ class RateLimiter :
                 f"after including the routers"
             )
 
-        route = _Route(request.scope["route"].path, request.method)
+        # route = _Route(request.scope["route"].path, request.method)
+        if not isinstance(request.scope["route"], Route) :
+            raise HeimdallRuntimeError(
+                f"{limit.owner}: the request has no Starlette route; rate limits work only on HTTP routes"
+            )
+        route = limit.contains_route(
+            request.scope["route"],
+            request.method
+        )
+
+        if route is None :
+            raise HeimdallRuntimeError(
+                f"{limit.owner}: this route was not seen by fastapi_heimdall.bind(app); bind must run after "
+                f"every route is added"
+            )
+
         ctx = IdentityContext(request=request, endpoint_kwargs=endpoint_kwargs, route_path=route.endpoint_url)
 
         record = _OutcomeRecord.extract(request.scope, strict=False)

@@ -1,6 +1,8 @@
 from http import HTTPMethod
 
 import pytest
+from fastapi.routing import APIRoute
+from starlette.routing import Route
 
 from fastapi_heimdall import RateLimiter
 from fastapi_heimdall.budget import Budget
@@ -52,10 +54,27 @@ def shared_limit(function=None, name="auth", limiter=None, **kwargs):
     )
 
 
+async def served(): ...
+
+
+def api_route(template, *methods):
+    return APIRoute(template, served, methods=list(methods))
+
+
+_ALIVE = []
+
+
+def serve(limit, template, *methods):
+    route = api_route(template, *methods)
+    _ALIVE.append(route)
+    limit.add_routes(template, route)
+    return route
+
+
 def frozen_limit():
     limiter = make_limiter()
     limit = endpoint_limit(limiter=limiter)
-    limit.add_route("/items", "GET")
+    serve(limit, "/items", "GET")
     limiter.bind()
     return limit
 
@@ -218,56 +237,111 @@ class TestEnable:
 
 
 class TestRoutes:
-    def test_add_routes_for_several_templates_and_methods(self):
+    def test_add_routes_adds_every_method_of_the_route(self):
         limit = endpoint_limit()
-        for template, method in [("/items", "GET"), ("/items", "HEAD"), ("/products", "GET"), ("/v2/items", "post")]:
-            limit.add_route(template, method)
-        assert limit.templates == frozenset({"/items", "/products", "/v2/items"})
-        assert _Route("/v2/items", "POST") in limit.routes
-        assert len(limit.routes) == 4
+        serve(limit, "/items", "GET", "POST")
+        assert limit.routes == frozenset({_Route("/items", "GET"), _Route("/items", "POST")})
+        assert limit.templates == frozenset({"/items"})
 
-    def test_the_same_route_twice_is_stored_once(self):
+    def test_several_routes_and_templates(self):
         limit = endpoint_limit()
-        limit.add_route("/items", "GET")
-        limit.add_route("/items", "get")
+        serve(limit, "/items", "GET")
+        serve(limit, "/products", "GET")
+        serve(limit, "/v2/items", "POST")
+        assert limit.templates == frozenset({"/items", "/products", "/v2/items"})
+        assert len(limit.routes) == 3
+
+    def test_the_full_path_is_stored_not_the_route_path(self):
+        limit = endpoint_limit()
+        route = api_route("/users/{user_id}", "GET")
+        limit.add_routes("/admin/users/{user_id}", route)
+        assert limit.routes == frozenset({_Route("/admin/users/{user_id}", "GET")})
+
+    def test_contains_route_finds_the_route_by_object_and_method(self):
+        limit = endpoint_limit()
+        route = serve(limit, "/items", "GET", "POST")
+        assert limit.contains_route(route, "GET") == _Route("/items", "GET")
+        assert limit.contains_route(route, "POST") == _Route("/items", "POST")
+        assert limit.contains_route(route, "DELETE") is None
+        assert limit.contains_route(api_route("/items", "GET"), "GET") is None
+
+    def test_plain_starlette_routes_work_too(self):
+        limit = endpoint_limit()
+        route = Route("/ping", served, methods=["GET"])
+        limit.add_routes("/plain/ping", route)
+        assert limit.contains_route(route, "HEAD") == _Route("/plain/ping", "HEAD")
+
+    def test_the_same_route_and_path_twice_is_harmless(self):
+        limit = endpoint_limit()
+        route = serve(limit, "/items", "GET")
+        limit.add_routes("/items", route)
         assert limit.routes == frozenset({_Route("/items", "GET")})
+
+    def test_one_route_under_two_paths_is_refused(self):
+        limit = endpoint_limit()
+        route = serve(limit, "/v1/shared", "GET")
+        with pytest.raises(ValueError, match=r"reachable under two paths through one route \(/v1/shared and /v2/shared\)"):
+            limit.add_routes("/v2/shared", route)
 
     def test_routes_is_a_frozen_copy(self):
         limit = endpoint_limit()
-        limit.add_route("/items", "GET")
+        serve(limit, "/items", "GET")
         routes = limit.routes
         assert isinstance(routes, frozenset)
-        limit.add_route("/items", "POST")
+        serve(limit, "/products", "GET")
         assert len(routes) == 1
 
-    def test_invalid_route_is_refused(self):
+    def test_invalid_template_is_refused(self):
         with pytest.raises(ValueError):
-            endpoint_limit().add_route("/items", "GE T")
+            endpoint_limit().add_routes("items", api_route("/items", "GET"))
+
+    @pytest.mark.parametrize(
+        ("arguments", "message"),
+        [
+            ((5, None, "GET"), "route_template must be a str, got int"),
+            (("/items", "route", "GET"), "add_route needs a Starlette Route, got str"),
+            (("/items", None, 5), "method must be a str, got 5"),
+        ],
+    )
+    def test_add_route_argument_types(self, arguments, message):
+        template, route, method = arguments
+        route = api_route("/items", "GET") if route is None else route
+        with pytest.raises(TypeError, match=message):
+            endpoint_limit().add_route(template, route, method)
+
+    @pytest.mark.parametrize(
+        ("route", "method", "message"),
+        [("route", "GET", "contains_route needs a Starlette Route, got str"), (None, 5, "method must be a str, got 5")],
+    )
+    def test_contains_route_argument_types(self, route, method, message):
+        route = api_route("/items", "GET") if route is None else route
+        with pytest.raises(TypeError, match=message):
+            endpoint_limit().contains_route(route, method)
 
     def test_no_routes_after_bind(self):
         limit = frozen_limit()
         assert limit.freezed is True
-        with pytest.raises(HeimdallRuntimeError, match="cannot add routes: the limit is frozen after bind"):
-            limit.add_route("/items", "POST")
+        with pytest.raises(HeimdallRuntimeError, match="the limit is frozen after bind"):
+            serve(limit, "/items", "POST")
 
 
 class TestScopeValue:
-    def test_endpoint_scope_value_is_the_raw_template_per_route(self):
+    def test_endpoint_scope_value_is_the_full_template_per_route(self):
         limit = endpoint_limit()
-        limit.add_route("/items", "GET")
-        limit.add_route("/products", "GET")
+        serve(limit, "/items", "GET")
+        serve(limit, "/products", "GET")
         assert limit.scope_value(_Route("/items", "GET")) == "/items"
         assert limit.scope_value(_Route("/products", "get")) == "/products"
 
     def test_endpoint_route_must_be_served(self):
         limit = endpoint_limit()
-        limit.add_route("/items", "GET")
+        serve(limit, "/items", "GET")
         with pytest.raises(ValueError, match="is not served at"):
             limit.scope_value(_Route("/items", "POST"))
 
     def test_endpoint_scope_value_needs_a_route(self):
         limit = endpoint_limit()
-        limit.add_route("/items", "GET")
+        serve(limit, "/items", "GET")
         with pytest.raises(TypeError, match="scope_value needs a _Route"):
             limit.scope_value("/items")
 

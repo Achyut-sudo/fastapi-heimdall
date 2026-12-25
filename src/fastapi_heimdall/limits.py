@@ -3,6 +3,8 @@ from collections.abc import Callable, Iterable
 from functools import wraps 
 from typing import TYPE_CHECKING
 
+from starlette.routing import Route
+
 from fastapi_heimdall.budget import Budget
 from fastapi_heimdall.enums import CountMode
 from fastapi_heimdall.enums import KeyScopes
@@ -26,9 +28,9 @@ type EndpointExempt = Callable[..., bool] | None | bool
 
 class _Route :
 
-    __slots__ = ("__endpoint_url","__method")
+    __slots__ = ("__endpoint_url","__method","__starlette_route")
 
-    def __init__(self,endpoint_url : str, method : str ) :
+    def __init__(self,endpoint_url : str, method : str ,starlette_route : Route | None = None   ) :
 
         if not isinstance(endpoint_url,str) :
             raise HeimdallTypeError(f"endpoint_url must be a str, got {type(endpoint_url).__name__}")
@@ -40,10 +42,14 @@ class _Route :
             raise HeimdallValueError(f"route {endpoint_url!r}: method must not be empty")
 
         validate_endpoint_url(endpoint_url)
+
+        if starlette_route is not None and not isinstance(starlette_route,Route) :
+            raise HeimdallTypeError(f"starlette_route must be a Starlette Route or None, got {type(starlette_route).__name__}")
              
 
         self.__endpoint_url = endpoint_url
         self.__method = validate_http_method(method)
+        self.__starlette_route = starlette_route
 
     @property
     def endpoint_url(self) -> str :
@@ -64,6 +70,10 @@ class _Route :
     def __repr__(self) -> str :
         return f"_Route({self.__endpoint_url!r}, {self.__method})"
 
+    @property
+    def starlette_route(self) :
+        return self.__starlette_route
+
 class _Limit(ABC) :
 
     __slots__ = ("_limiter","_function", "_qualname", "_exempt", "_routes", "_enabled")
@@ -79,7 +89,8 @@ class _Limit(ABC) :
         self._qualname = f"{function.__module__}.{function.__qualname__}"
         self._check_exempt(exempt)
         self._exempt = exempt
-        self._routes : set[_Route] = set()
+        # self._routes : set[_Route] = set()
+        self._routes : dict[tuple[int,str],_Route] ={}
         self._enabled = True 
 
     def _check_exempt(self, exempt : object) -> None :
@@ -138,21 +149,45 @@ class _Limit(ABC) :
 
     @property
     def routes(self) -> frozenset[_Route] :
-        return frozenset(self._routes)
+        return frozenset(self._routes.values())
 
     @property
     def templates(self) -> frozenset[str] :
-        return frozenset(route.endpoint_url for route in self._routes)
+        return frozenset(route.endpoint_url for route in self.routes)
 
 
     @property
     def owner(self) -> str :
         return f"endpoint {self._qualname!r}"
 
-    @_freeze_gaurd("cannot add routes: the limit is frozen after bind")
-    def add_route(self, route_template : str, method : str) -> None :
-        self._routes.add(_Route(route_template, method))
+    @property
+    def limiter(self) -> RateLimiter :
+        return self._limiter
 
+    @_freeze_gaurd("cannot add route: the limit is frozen after bind")
+    def add_route(self, route_template : str, starlette_route : Route, method: str) -> None :
+
+        if not isinstance(route_template,str)  :
+            raise HeimdallTypeError(f"{self.owner}: route_template must be a str, got {type(route_template).__name__}")
+
+        if not isinstance(starlette_route,Route) :
+            raise HeimdallTypeError(f"{self.owner}: add_route needs a Starlette Route, got {type(starlette_route).__name__}")
+
+        if not isinstance(method,str) :
+            raise HeimdallTypeError(f"{self.owner}: method must be a str, got {method!r}")
+        route_obj = _Route(route_template,method, starlette_route)
+        key = (id(starlette_route),method)
+        if key in self._routes and route_obj != self._routes[key] :
+            raise HeimdallValueError(
+                f"{self.owner}: {method} is reachable under two paths through one route "
+                f"({self._routes[key].endpoint_url} and {route_template}); include the router once"
+            )
+        self._routes[key] = route_obj
+
+    @_freeze_gaurd("cannot add routes: the limit is frozen after bind")
+    def add_routes(self, route_template : str, starlette_route : Route) -> None :
+        for method in starlette_route.methods or () :
+            self.add_route(route_template,starlette_route,method)
 
     @property
     @abstractmethod
@@ -190,6 +225,16 @@ class _Limit(ABC) :
 
         object.__setattr__(self._function,LimitContants.ENDPOINT_METHOD_TAG_NAME,self) 
 
+    def contains_route(self,starlette_route : Route , method : str) :
+
+        if not isinstance(starlette_route , Route) :
+            raise HeimdallTypeError(f"{self.owner}: contains_route needs a Starlette Route, got {type(starlette_route).__name__}")
+
+        if not isinstance(method,str) : 
+            raise HeimdallTypeError(f"{self.owner}: method must be a str, got {method!r}")
+
+        return self._routes.get((id(starlette_route),method),None)
+    
 class _EndpointLimit(_Limit) :
 
     __slots__ = ("_policies", "_count", "_failure_statuses")
@@ -219,7 +264,7 @@ class _EndpointLimit(_Limit) :
     def scope_value(self, route : _Route) -> str :
         if not isinstance(route, _Route) :
             raise HeimdallTypeError(f"{self.owner}: scope_value needs a _Route, got {type(route).__name__}")
-        if route not in self._routes :
+        if route not in self.routes :
             raise HeimdallValueError(f"{self.owner}: is not served at {route!r}")
         return route.endpoint_url
 
