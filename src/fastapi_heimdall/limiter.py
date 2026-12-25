@@ -31,7 +31,6 @@ from fastapi_heimdall.settings import KeySettings
 from fastapi_heimdall.settings import LogSettings
 from fastapi_heimdall.identity import IdentityContext
 from fastapi_heimdall.outcome import _OutcomeRecord
-from fastapi_heimdall.storage import PolicyCheck
 from fastapi_heimdall.storage import Storage
 from fastapi_heimdall.storage import check_storage
 from fastapi_heimdall.utils import check_exempt_value
