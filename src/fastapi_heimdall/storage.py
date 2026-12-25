@@ -3,6 +3,14 @@ from typing import Protocol, runtime_checkable
 from fastapi_heimdall.checks import CheckResult
 from fastapi_heimdall.checks import PolicyCheck
 from fastapi_heimdall.errors import HeimdallTypeError
+from fastapi_heimdall.memory_storage import InMemoryStorage
+
+__all__ = [
+    "InMemoryStorage",
+    "Storage",
+    "check_storage",
+    "is_storage",
+]
 
 
 @runtime_checkable
@@ -42,3 +50,6 @@ def check_storage(obj : object) -> None :
             f"storage must implement the Storage interface ({', '.join(_STORAGE_METHODS)}); "
             f"{type(obj).__name__} is missing {', '.join(missing)}"
         )
+
+
+InMemoryStorage.__module__ = __name__

@@ -10,15 +10,24 @@ from fastapi_heimdall.budget import Budget
 from fastapi_heimdall.checks import (
     CheckResult,
     DayRuleCheck,
+    DayRuleCheckResult,
     EscalateActionCheck,
+    EscalateActionCheckResult,
     HourRuleCheck,
+    HourRuleCheckResult,
     LockoutActionCheck,
+    LockoutActionCheckResult,
     MinuteRuleCheck,
+    MinuteRuleCheckResult,
     PolicyCheck,
+    PolicyCheckResult,
     RejectActionCheck,
+    RejectActionCheckResult,
     _action_check,
     _ActionCheck,
+    _ActionCheckResult,
     _RuleCheck,
+    _RuleCheckResult,
 )
 from fastapi_heimdall.enums import ActionKind, _PoliyKeyOrders
 from fastapi_heimdall.identity import IP, Identity, IdentityContext
@@ -153,13 +162,13 @@ class TestActionChecks:
 
 class TestPolicyCheck:
     def test_rules_are_sorted_into_key_order(self):
-        check = PolicyCheck(policy_keys("MINUTE_RULE", "DAY_RULE"), (DayRuleCheck(100), MinuteRuleCheck(5)), RejectActionCheck())
+        check = PolicyCheck("ip", policy_keys("MINUTE_RULE", "DAY_RULE"), (DayRuleCheck(100), MinuteRuleCheck(5)), RejectActionCheck())
         assert [type(rule) for rule in check.rules] == [MinuteRuleCheck, DayRuleCheck]
 
     def test_helpers(self):
         hour = HourRuleCheck(20)
         check = PolicyCheck(
-            policy_keys("MINUTE_RULE", "HOUR_RULE", "LOCKOUT", "STRIKE"),
+            "ip", policy_keys("MINUTE_RULE", "HOUR_RULE", "LOCKOUT", "STRIKE"),
             (hour, MinuteRuleCheck(5)),
             EscalateActionCheck((60, 120), 3600),
             reset_on_success=True,
@@ -177,40 +186,40 @@ class TestPolicyCheck:
         assert check.reset_on_success is True
 
     def test_reject_has_no_lockout_or_strikes_key(self):
-        check = PolicyCheck(policy_keys("MINUTE_RULE"), (MinuteRuleCheck(5),), RejectActionCheck())
+        check = PolicyCheck("ip", policy_keys("MINUTE_RULE"), (MinuteRuleCheck(5),), RejectActionCheck())
         assert check.lockout_key is None
         assert check.strikes_key is None
         assert check.reset_on_success is False
 
     def test_rule_key_of_another_rule(self):
-        check = PolicyCheck(policy_keys("MINUTE_RULE"), (MinuteRuleCheck(5),), RejectActionCheck())
+        check = PolicyCheck("ip", policy_keys("MINUTE_RULE"), (MinuteRuleCheck(5),), RejectActionCheck())
         with pytest.raises(ValueError, match="is not a rule of this policy check"):
             check.rule_key(DayRuleCheck(100))
 
     def test_keys_must_be_policy_keys(self):
         with pytest.raises(TypeError, match="keys must be a PolicyKeys, got dict"):
-            PolicyCheck({}, (MinuteRuleCheck(5),), RejectActionCheck())
+            PolicyCheck("ip", {}, (MinuteRuleCheck(5),), RejectActionCheck())
 
     @pytest.mark.parametrize("rules", [[MinuteRuleCheck(5)], (MinuteRuleCheck(5), "hour")])
     def test_rules_must_be_a_tuple_of_rule_checks(self, rules):
         with pytest.raises(TypeError, match="rules must be a tuple of rule checks"):
-            PolicyCheck(policy_keys("MINUTE_RULE"), rules, RejectActionCheck())
+            PolicyCheck("ip", policy_keys("MINUTE_RULE"), rules, RejectActionCheck())
 
     def test_needs_at_least_one_rule(self):
         with pytest.raises(ValueError, match="at least one rule"):
-            PolicyCheck(policy_keys(), (), RejectActionCheck())
+            PolicyCheck("ip", policy_keys(), (), RejectActionCheck())
 
     def test_one_rule_per_window(self):
         with pytest.raises(ValueError, match="at most one rule per window"):
-            PolicyCheck(policy_keys("MINUTE_RULE"), (MinuteRuleCheck(5), MinuteRuleCheck(9)), RejectActionCheck())
+            PolicyCheck("ip", policy_keys("MINUTE_RULE"), (MinuteRuleCheck(5), MinuteRuleCheck(9)), RejectActionCheck())
 
     def test_action_must_be_an_action_check(self):
         with pytest.raises(TypeError, match="action must be an action check, got str"):
-            PolicyCheck(policy_keys("MINUTE_RULE"), (MinuteRuleCheck(5),), "reject")
+            PolicyCheck("ip", policy_keys("MINUTE_RULE"), (MinuteRuleCheck(5),), "reject")
 
     def test_reset_on_success_must_be_a_bool(self):
         with pytest.raises(TypeError, match="reset_on_success must be a bool"):
-            PolicyCheck(policy_keys("MINUTE_RULE"), (MinuteRuleCheck(5),), RejectActionCheck(), 1)
+            PolicyCheck("ip", policy_keys("MINUTE_RULE"), (MinuteRuleCheck(5),), RejectActionCheck(), 1)
 
     @pytest.mark.parametrize(
         ("parts", "action", "missing", "unexpected"),
@@ -224,10 +233,10 @@ class TestPolicyCheck:
     def test_keys_must_match_rules_and_action(self, parts, action, missing, unexpected):
         message = f"missing {missing}, unexpected {unexpected}"
         with pytest.raises(ValueError, match=message.replace("[", r"\[").replace("]", r"\]")):
-            PolicyCheck(policy_keys(*parts), (MinuteRuleCheck(5),), action)
+            PolicyCheck("ip", policy_keys(*parts), (MinuteRuleCheck(5),), action)
 
     def test_is_frozen(self):
-        check = PolicyCheck(policy_keys("MINUTE_RULE"), (MinuteRuleCheck(5),), RejectActionCheck())
+        check = PolicyCheck("ip", policy_keys("MINUTE_RULE"), (MinuteRuleCheck(5),), RejectActionCheck())
         with pytest.raises(AttributeError):
             check.reset_on_success = True
 
@@ -271,29 +280,126 @@ class TestPolicyCheckNew:
             _action_check(object())
 
 
+def policy_result(name, action, *rules):
+    return PolicyCheckResult(name, rules or (MinuteRuleCheckResult(5, 0, 30),), action)
+
+
+class TestRuleCheckResults:
+    @pytest.mark.parametrize(
+        ("cls", "window"), [(MinuteRuleCheckResult, 60), (HourRuleCheckResult, 3600), (DayRuleCheckResult, 86400)]
+    )
+    def test_fields_and_window(self, cls, window):
+        result = cls(limit=5, remaining=2, reset_after=37)
+        assert (result.limit, result.remaining, result.reset_after, result.window) == (5, 2, 37, window)
+        assert not hasattr(result, "__dict__")
+
+    def test_base_class_is_refused(self):
+        with pytest.raises(TypeError, match="_RuleCheckResult is a base class"):
+            _RuleCheckResult(5, 1, 3)
+
+    @pytest.mark.parametrize(
+        ("arguments", "message"),
+        [
+            ((0, 0, 0), "limit must be a positive int"),
+            ((5, 6, 0), r"remaining must be an int from 0 to the limit \(5\)"),
+            ((5, -1, 0), "remaining must be an int from 0 to the limit"),
+            ((5, 1, -1), "reset_after must be a non-negative int"),
+            ((5, 1, 1.5), "reset_after must be a non-negative int"),
+        ],
+    )
+    def test_validation(self, arguments, message):
+        with pytest.raises(ValueError, match=f"MinuteRuleCheckResult: {message}"):
+            MinuteRuleCheckResult(*arguments)
+
+
+class TestActionCheckResults:
+    def test_kinds_and_defaults(self):
+        assert RejectActionCheckResult().kind is ActionKind.REJECT
+        assert LockoutActionCheckResult() == LockoutActionCheckResult(locked_for=0, report_retry_after=True)
+        assert EscalateActionCheckResult(2).kind is ActionKind.ESCALATE
+        assert EscalateActionCheckResult(2).locked_for == 0
+
+    def test_base_class_is_refused(self):
+        with pytest.raises(TypeError, match="_ActionCheckResult is a base class"):
+            _ActionCheckResult()
+
+    @pytest.mark.parametrize("locked_for", [-1, None, 1.5])
+    def test_locked_for_must_be_a_non_negative_int(self, locked_for):
+        with pytest.raises(ValueError, match="locked_for must be a non-negative int"):
+            LockoutActionCheckResult(locked_for=locked_for)
+
+    @pytest.mark.parametrize("strikes", [-1, 1.5, None])
+    def test_strikes_must_be_a_non_negative_int(self, strikes):
+        with pytest.raises(ValueError, match="strikes must be a non-negative int"):
+            EscalateActionCheckResult(strikes)
+
+
+class TestPolicyCheckResult:
+    def test_composite_policy_names_are_allowed(self):
+        assert policy_result("header.x-user|ip", RejectActionCheckResult()).name == "header.x-user|ip"
+
+    @pytest.mark.parametrize("name", ["", 5, None])
+    def test_name_must_be_a_non_empty_str(self, name):
+        with pytest.raises(TypeError, match="PolicyCheckResult: name must be a non-empty str"):
+            policy_result(name, RejectActionCheckResult())
+
+    def test_one_result_per_window(self):
+        with pytest.raises(ValueError, match="at most one result per window"):
+            policy_result("ip", RejectActionCheckResult(), MinuteRuleCheckResult(5, 1, 3), MinuteRuleCheckResult(9, 1, 3))
+
+    def test_needs_a_rule_result(self):
+        with pytest.raises(ValueError, match="needs at least one rule result"):
+            PolicyCheckResult("ip", (), RejectActionCheckResult())
+
+    def test_action_must_be_an_action_result(self):
+        with pytest.raises(TypeError, match="action must be an action check result, got RejectActionCheck"):
+            PolicyCheckResult("ip", (MinuteRuleCheckResult(5, 1, 3),), RejectActionCheck())
+
+
 class TestCheckResult:
     def test_allowed(self):
-        result = CheckResult(True)
+        result = CheckResult(True, (policy_result("ip", LockoutActionCheckResult()),))
         assert result.allowed is True
         assert result.retry_after is None
 
-    def test_rejected_with_and_without_retry_after(self):
-        assert CheckResult(False).retry_after is None
-        assert CheckResult(False, 30).retry_after == 30
+    def test_rejected_by_reject_reports_nothing(self):
+        result = CheckResult(False, (policy_result("ip", LockoutActionCheckResult()), policy_result("u", RejectActionCheckResult())))
+        assert result.retry_after is None
+
+    def test_retry_after_is_the_longest_reported_lock(self):
+        result = CheckResult(
+            False,
+            (
+                policy_result("ip", LockoutActionCheckResult(locked_for=900)),
+                policy_result("u", EscalateActionCheckResult(2, locked_for=120)),
+            ),
+        )
+        assert result.retry_after == 900
+
+    def test_hidden_locks_are_left_out(self):
+        result = CheckResult(
+            False,
+            (
+                policy_result("ip", LockoutActionCheckResult(locked_for=900, report_retry_after=False)),
+                policy_result("u", EscalateActionCheckResult(2, locked_for=120)),
+            ),
+        )
+        assert result.retry_after == 120
+        hidden = CheckResult(False, (policy_result("ip", LockoutActionCheckResult(locked_for=900, report_retry_after=False)),))
+        assert hidden.retry_after is None
+
+    def test_action_check_results_follow_the_policies(self):
+        actions = (LockoutActionCheckResult(locked_for=5), RejectActionCheckResult())
+        result = CheckResult(False, tuple(policy_result(name, action) for name, action in zip(("a", "b"), actions)))
+        assert result.action_check_results == actions
 
     def test_retry_after_only_for_rejected(self):
         with pytest.raises(ValueError, match="only reported for a rejected request"):
-            CheckResult(True, 30)
+            CheckResult(True, (policy_result("ip", LockoutActionCheckResult(locked_for=900)),))
 
-    @pytest.mark.parametrize("retry_after", [0, -3])
-    def test_retry_after_must_be_positive(self, retry_after):
-        with pytest.raises(ValueError, match="must be positive"):
-            CheckResult(False, retry_after)
-
-    @pytest.mark.parametrize("retry_after", [1.5, "30", True])
-    def test_retry_after_must_be_an_int(self, retry_after):
-        with pytest.raises(TypeError):
-            CheckResult(False, retry_after)
+    def test_results_must_be_a_tuple(self):
+        with pytest.raises(TypeError, match="policy_check_results must be a tuple of PolicyCheckResult"):
+            CheckResult(False, [policy_result("ip", RejectActionCheckResult())])
 
     @pytest.mark.parametrize("allowed", [1, "yes", None])
     def test_allowed_must_be_a_bool(self, allowed):

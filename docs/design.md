@@ -292,6 +292,11 @@ publishable on its own. An app uses it like any third-party library.
                       finds its full path through its route object; one route under two
                       paths is a bind problem.
   Updated for 64    - Decisions 24, 58A, 58D.
+  Decision 65 (new) - InMemoryStorage: one OrderedDict per rule key, time.monotonic
+                      (not configurable), atomic by having no await, lazy expiry;
+                      checks return one PolicyCheckResult per policy, and retry_after
+                      is computed from them; PolicyCheck carries the policy name.
+  Updated for 65    - Decisions 54, 60, 61.
 ```
 
 ## CORE CONCEPTS
@@ -4242,7 +4247,8 @@ DECIDED: B.
 
   The interface is HIGH-LEVEL. A check must be atomic (read the counters, decide,
   write - no other request in between, Decision 2). Redis does that with the Lua
-  script, memory with a lock. Low-level get / set would let a caller combine them
+  script, memory by running each call without any await (REVISED by Decision 65;
+  first "with a lock"). Low-level get / set would let a caller combine them
   and lose atomicity, so each operation is complete and atomic inside the backend:
     class Storage(Protocol):
         async def check_and_record(request_keys, policies, request_id) -> Decision
@@ -4258,7 +4264,8 @@ DECIDED: B.
   in-memory backend uses them as dict keys).
   OnCacheFailure (fail open / closed) applies to any backend that can fail.
 
-  InMemoryStorage - for development, tests and single-process apps. Documented:
+  InMemoryStorage - for development, tests and single-process apps; built in Decision
+  65 and imported from fastapi_heimdall.storage. Documented:
     - counters live in ONE process: with several workers (uvicorn --workers 4) each
       has its own counters, so the effective limit is multiplied
     - everything (counters, lockouts) is lost on restart
@@ -4790,7 +4797,10 @@ DECIDED: B. (REVISED by Decision 61: the check classes live in checks.py, keys a
         durations  one per strike step, jitter applied, already drawn
     kind    property: ActionKind.REJECT / LOCKOUT / ESCALATE (enums.py)
 
-  PolicyCheck(keys, rules, action, reset_on_success=False)
+  PolicyCheck(name, keys, rules, action, reset_on_success=False)
+    name    the policy's name (policy.name), a non-empty str; it names the policy
+            in the results (65). Not re-validated: Policy already checked it, and a
+            composite default name holds "|" (header.x-user|ip)
     keys    the policy's PolicyKeys (keys.py)
     rules   tuple of rule checks, at least one, at most one per window; sorted
             into minute -> hour -> day order
@@ -4799,13 +4809,24 @@ DECIDED: B. (REVISED by Decision 61: the check classes live in checks.py, keys a
              lockout key, an escalate also a strikes key, a reject neither)
     reset_on_success  lets the outcome record pick the policies to reset
 
-  CheckResult(allowed, retry_after=None)
+  CheckResult(allowed, policy_check_results=())   (REVISED by Decision 65)
     allowed      True = within every limit AND recorded; False = rejected, nothing
                  written
-    retry_after  only for a rejection, only if that policy reports it (20B); with
-                 several policies rejecting, the LONGEST reported lockout (11)
-    later, additively: per-rule usage for RateLimitInfo (parked) as a new optional
-    field - existing storages keep working
+    policy_check_results  one PolicyCheckResult per policy, in the order of checks:
+                 PolicyCheckResult(name, rules, action, reset_on_success=False)
+                   rules   one result per rule: MinuteRuleCheckResult /
+                           HourRuleCheckResult / DayRuleCheckResult(limit, remaining,
+                           reset_after); remaining 0..limit; reset_after = seconds
+                           until the oldest entry leaves the window, 0 if empty
+                   action  RejectActionCheckResult() /
+                           LockoutActionCheckResult(locked_for=0, report_retry_after) /
+                           EscalateActionCheckResult(strikes, locked_for=0,
+                           report_retry_after); locked_for = seconds left on the lock,
+                           0 = not locked
+    retry_after  a PROPERTY, computed from the results: the longest locked_for > 0
+                 among the policies that report it (20B, 11); None if none
+    action_check_results  a property: the action result of every policy
+    The per-rule results are the groundwork for RateLimitInfo (parked).
 
   Storage (Protocol):
     check_and_record(checks, request_id) -> CheckResult
@@ -4861,8 +4882,9 @@ DECIDED: B, in checks.py (storage.py keeps only the Storage protocol):
     EscalateActionCheck); each kind has exactly its own fields, so an invalid
     combination cannot be built. Shapes in Decision 60.
   - PolicyCheck helpers for storages: rule_key(rule), rule_keys (the same order as
-    rules), lockout_key, strikes_key, script_keys (every key in key order: minute,
-    hour, day, lockout, strikes).
+    rules), rules_with_keys ((rule, key) pairs, the same order), lockout_key,
+    strikes_key, script_keys (every key in key order: minute, hour, day, lockout,
+    strikes).
   - PolicyCheck.new(route, key_settings, policy, limit, ctx) builds a check: the keys
     through PolicyKeys.new, the rule checks from policy.rules, the action check from
     policy.on_limit_exceeded (durations drawn here, once per request). The limiter
@@ -5053,4 +5075,113 @@ DECIDED: B.
     paths through one route (/v1/shared and /v2/shared); include the router once"):
     an error, or with strict=False a warning - then both paths share one counter.
     Up to FastAPI 0.136 the two paths are two route objects and are counted separately.
+```
+
+## DECISION 65: How does InMemoryStorage work, and what does a check return?
+
+```text
+Problem: the first real storage. It implements Decision 60 / 11 (all policies checked,
+  counting all-or-nothing, actions per policy) in one process, and is the faithful
+  stand-in for RedisStorage in tests.
+```
+
+### 65A: One rule key
+
+```text
+Needs: count the entries inside the window, add one per request id, remove ONE
+  given request id (refund), delete a whole key, know the oldest entry.
+
+Options:
+  A) dict  request_id -> time added
+  B) deque (time, request_id), oldest first
+  C) a plain counter
+  D) heap (expiry, request_id) + dict request_id -> expiry
+  E) OrderedDict  request_id -> time added
+
+Pros / Cons:
+  dict (A)          + refund O(1)
+                    - removing the FIRST item repeatedly gets slower (gaps)
+  deque (B)         + dropping expired entries is cheap
+                    - refund must search for the id
+  counter (C)       - no sliding window, no refund of one request (5, 59)
+  heap + dict (D)   + works
+                    - two structures to keep in sync; a refunded id stays in the heap
+                      (lazy deletion)
+  OrderedDict (E)   + one window per key, so entries expire in insertion order: the
+                      oldest is always first; no sorting needed
+                    + add, refund, drop-oldest, count and oldest are all O(1)
+                    + behaves like the planned sorted set (59)
+
+DECIDED: E.
+  - expired entries are dropped from the front until the first one inside the
+    window; never capped: a cap would leave expired entries in the count and reject
+    requests that should pass. A key never holds more than its rule's limit
+    (Decision 7), so a cleanup removes at most that many
+  - lockouts: lockout key -> the time the lock ENDS; strikes: strikes key ->
+    (count, the time the strikes expire); end times, so one subtraction gives both
+    "still active?" and "how long is left"
+```
+
+### 65B: The clock
+
+```text
+Options:
+  A) time.time()       - wall clock; jumps when the system clock is adjusted, which
+                         breaks the insertion order = expiry order rule (65A) and
+                         stretches or cuts locks
+  B) time.monotonic()  + never goes backwards; differences are real elapsed time
+                       - meaningful inside one process only (fine: in-memory is per
+                         process)
+  C) configurable (a clock= argument)
+                       - a wrong clock (time.time, milliseconds, ...) silently breaks
+                         windows and locks; an extra public API
+
+DECIDED: B, not configurable. InMemoryStorage() takes no arguments; the clock is the
+  private _clock slot (time.monotonic). Tests replace storage._clock on their own
+  instance to move time instantly - never time.monotonic itself, which asyncio uses.
+  RedisStorage uses Redis TIME instead (59).
+```
+
+### 65C: Atomicity
+
+```text
+DECIDED: every method is async but contains NO await, so in one event loop nothing
+  else runs inside a call: each check_and_record / settle is atomic, as the Lua
+  script is in Redis. No lock is needed. Any await added inside a method later would
+  break this.
+```
+
+### 65D: Expiry and memory
+
+```text
+DECIDED (v1): lazy only. Expired entries, ended locks and expired strikes are removed
+  when their key is next used; an emptied rule key is deleted.
+  Accepted: keys of callers who never come back stay in memory, so a long-running
+  single process slowly accumulates them. A periodic sweep is a possible later
+  addition.
+  Documented with the class (54): per process, lost on restart, no background sweep.
+```
+
+### 65E: What a check returns
+
+```text
+DECIDED: CheckResult(allowed, policy_check_results) with one PolicyCheckResult per
+  policy (shapes in Decision 60), in every response, allowed or rejected:
+    a policy locked before this request -> its real rule counts; locked_for = the
+                                           remaining lock, rounded up
+    a policy over its limit now          -> its action applied now; locked_for = the
+                                           new lock's duration (escalate: strikes
+                                           after the +1); the full rule remaining 0
+    a policy that passes                 -> its counts after this request if the
+                                           request was recorded, without it if
+                                           another policy rejected it; locked_for 0
+  - one class per window and per action kind, like the checks (61): an invalid
+    combination cannot be built
+  - locked_for = 0 means "not locked" (like reset_after = 0 for an empty rule): real
+    locks are rounded up, so they are always at least 1
+  - retry_after is computed from the action results (60), so storages cannot get
+    Decision 11's rule wrong
+  - OPEN: reset_after in a rule result means "seconds until a slot frees up", the
+    same name as EscalatingLockout's reset_after (strikes forgiveness, 12); a rename
+    (e.g. frees_in) is to be decided with RateLimitInfo
 ```

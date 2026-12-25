@@ -19,7 +19,7 @@ from fastapi_heimdall.keys import PolicyKeys
 
 def minute_check(key, reset_on_success=False):
     keys = PolicyKeys(MappingProxyType({_PoliyKeyOrders.MINUTE_RULE: key}))
-    return PolicyCheck(keys, (MinuteRuleCheck(5),), RejectActionCheck(), reset_on_success)
+    return PolicyCheck("policy", keys, (MinuteRuleCheck(5),), RejectActionCheck(), reset_on_success)
 
 
 PLAIN = minute_check("ip-minute")

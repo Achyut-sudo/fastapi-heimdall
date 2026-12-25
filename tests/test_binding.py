@@ -14,7 +14,7 @@ from starlette.routing import Mount, Route, Router
 from fastapi_heimdall import RateLimiter
 from fastapi_heimdall.binding import _collect_decorated_endpoints, _execute_bind, bind
 from fastapi_heimdall.budget import Budget
-from fastapi_heimdall.checks import CheckResult
+from fastapi_heimdall.checks import CheckResult, LockoutActionCheckResult, MinuteRuleCheckResult, PolicyCheckResult
 from fastapi_heimdall.errors import HeimdallError, HeimdallRuntimeError, HeimdallTypeError
 from fastapi_heimdall.handlers import install_default_handlers
 from fastapi_heimdall.identity import IP, Identity
@@ -33,7 +33,10 @@ class RecordingStorage:
 
     async def check_and_record(self, checks, request_id):
         self.scopes.append(checks[0].rule_keys[0].split(":")[1])
-        return CheckResult(True) if self.allowed else CheckResult(False, 30)
+        if self.allowed:
+            return CheckResult(True)
+        locked = PolicyCheckResult("policy", (MinuteRuleCheckResult(5, 0, 30),), LockoutActionCheckResult(locked_for=30))
+        return CheckResult(False, (locked,))
 
     async def settle(self, checks, request_id, *, refund, reset): ...
 
