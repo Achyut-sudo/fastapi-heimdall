@@ -104,10 +104,13 @@ Every policy is checked, and each applies its own action only when its own rule 
 full:
 
 ```python
+@app.post("/sign-in")
 @limiter.rate_limit(
     Policy(IP, MinuteRule(20), on_limit_exceeded=Lockout(600), name="ip"),
     Policy(EMAIL, HourRule(20), name="email"),
 )
+async def sign_in(form: SignIn):
+    ...
 ```
 
 Here a full `ip` policy locks that IP for 10 minutes, while a full `email` policy only

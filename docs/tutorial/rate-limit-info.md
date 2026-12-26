@@ -31,12 +31,19 @@ OpenAPI schema.
 requests left, across all policies. On a tie, the one that frees up later.
 
 ```python
-policy, rule = info.tightest
-policy            # "ip": the policy's name
-rule.window       # 60: the rule's window in seconds
-rule.limit        # 10: requests allowed per window
-rule.remaining    # 7: requests left now
-rule.reset        # 42: seconds until a slot frees up
+@app.get("/usage")
+@limiter.rate_limit(Policy(IP, MinuteRule(10), name="ip"))
+async def usage(info: RateLimitInfo | None = None):
+    if info is None:
+        return None
+    policy, rule = info.tightest
+    return {
+        "policy": policy,             # "ip": the policy's name
+        "window": rule.window,        # 60: the rule's window in seconds
+        "limit": rule.limit,          # 10: requests allowed per window
+        "remaining": rule.remaining,  # 9: requests left now
+        "reset": rule.reset,          # 60: seconds until a slot frees up
+    }
 ```
 
 ## Every policy and rule
@@ -44,10 +51,21 @@ rule.reset        # 42: seconds until a slot frees up
 `info.policy_infos` holds everything, sorted tightest first:
 
 ```python
-for policy in info.policy_infos:
-    print(policy.name)
-    for rule in policy.rule_infos:
-        print(rule.window, rule.limit, rule.remaining, rule.reset)
+@app.get("/usage/all")
+@limiter.rate_limit(Policy(IP, MinuteRule(10), DayRule(200), name="ip"))
+async def all_usage(info: RateLimitInfo | None = None):
+    if info is None:
+        return []
+    return [
+        {
+            "policy": policy.name,
+            "rules": [
+                {"window": r.window, "limit": r.limit, "remaining": r.remaining, "reset": r.reset}
+                for r in policy.rule_infos
+            ],
+        }
+        for policy in info.policy_infos
+    ]
 ```
 
 ## When it is None

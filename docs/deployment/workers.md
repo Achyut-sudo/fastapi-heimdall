@@ -24,6 +24,12 @@ atomically. Sixty simultaneous requests against a limit of 10 get exactly 10 thr
 whichever workers they reach.
 
 ```python
+import redis.asyncio as redis
+
+from fastapi_heimdall import RateLimiter
+from fastapi_heimdall.storage import RedisStorage
+
+client = redis.Redis.from_url("redis://redis.internal:6379/0", socket_connect_timeout=0.5, socket_timeout=0.5)
 limiter = RateLimiter(RedisStorage(client), "shop-prod")
 ```
 

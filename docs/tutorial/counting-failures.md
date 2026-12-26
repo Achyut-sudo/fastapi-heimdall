@@ -57,12 +57,15 @@ that succeeds in the first place.
 others keep counting:
 
 ```python
+@app.post("/sign-in")
 @limiter.rate_limit(
     Policy(IP, HourRule(200), name="ip"),                                      # keeps counting
     Policy(IP | EMAIL, MinuteRule(5), reset_on_success=True, name="ip-email"),  # resets
     count=CountMode.FAILURES,
     failure_statuses={401},
 )
+async def sign_in(form: SignIn):
+    ...
 ```
 
 !!! warning

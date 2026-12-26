@@ -333,6 +333,8 @@ publishable on its own. An app uses it like any third-party library.
   Decision 74 (new) - the endpoint scope includes the HTTP method: METHOD[/template],
                       validated, then hashed; budgets are unchanged.
   Updated for 74    - Decisions 5D (key notes), 19, 45B, 62.
+  Decision 75 (new) - Python 3.14+ for 0.1.0; 3.13 support planned for the next version
+                      (from __future__ import annotations, uuid4 for request ids).
 ```
 
 ## CORE CONCEPTS
@@ -5725,4 +5727,38 @@ DECIDED: A1.
   - accepted: a multi-method route counts per method; an app wanting one count across
     methods uses a budget
   - every endpoint key changes once (no release had shipped)
+```
+
+
+
+## DECISION 75: Which Python versions does 0.1.0 support?
+
+```text
+Problem: requires-python is >=3.14 and everything is tested on 3.14 only. Many
+  production apps run 3.12 or 3.13 (Ubuntu 24.04 LTS ships 3.12, Debian 13 ships 3.13).
+  The code depends on two 3.14-only features: lazy annotations (annotations name classes
+  defined later, e.g. _IdentityComponent in its own methods) and uuid.uuid7 for the
+  request id (outcome.py).
+
+Measured on a throwaway copy:
+  3.13 - from __future__ import annotations in the 31 modules + uuid4 for the request
+         id -> all 1158 tests pass (and still on 3.14)
+  3.12 - additionally fails on zero-argument super() inside slotted dataclasses
+         (components.py __post_init__; 33 super() calls to review)
+
+Options:
+  A) Keep >=3.14
+  B) Support >=3.13 (the two changes)
+  C) Support >=3.12 (B + the super() fixes)
+Pros / Cons:
+  A  + no change before the first release, everything already tested
+     - the smallest audience
+  B  + proven on 3.13, a small change
+     - the request id changes from uuid7 to uuid4 (its time order is unused: the
+       sorted-set score holds the time)
+  C  + the largest audience
+     - the most changes, unknown extent, the most risk before a release
+
+DECIDED: A for 0.1.0; B in the next version (widening requires-python never breaks
+  an existing user). C when users ask for it.
 ```

@@ -39,8 +39,21 @@ and claimed only if **every** part is claimed.
 
 ## Custom resolvers
 
-```python
-Identity(name, resolver, *, shared=True, claimed=True)
+```python title="Signature"
+from collections.abc import Callable
+
+from fastapi_heimdall.identity import IdentityContext
+
+
+class Identity:
+    def __init__(
+        self,
+        name: str,
+        resolver: Callable[[IdentityContext], str | int],
+        *,
+        shared: bool = True,
+        claimed: bool = True,
+    ) -> None: ...
 ```
 
 `resolver(ctx: IdentityContext)` is a plain function (not async) that returns the value

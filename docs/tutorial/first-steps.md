@@ -92,6 +92,8 @@ was made, so there is no burst at the turn of the minute.
 ```python
 @app.get("/items")
 @limiter.rate_limit(Policy(IP, MinuteRule(5)))
+async def list_items():
+    ...
 ```
 
 The rate-limit decorator goes **below** the route decorator, so that FastAPI registers
@@ -118,8 +120,13 @@ fastapi_heimdall.bind(app)
     the end:
 
     ```python
-    app.include_router(users.router)
-    app.include_router(items.router)
+    from fastapi import APIRouter
+
+    users = APIRouter(prefix="/users")
+    items = APIRouter(prefix="/items")
+
+    app.include_router(users)
+    app.include_router(items)
 
     fastapi_heimdall.bind(app)
     ```

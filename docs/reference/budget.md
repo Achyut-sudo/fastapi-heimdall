@@ -2,8 +2,21 @@
 
 ## `Budget`
 
-```python
-Budget(name, *policies, count=CountMode.ALL, failure_statuses={401, 403})
+```python title="Signature"
+from collections.abc import Iterable
+
+from fastapi_heimdall.budget import CountMode
+from fastapi_heimdall.policy import Policy
+
+
+class Budget:
+    def __init__(
+        self,
+        name: str,
+        *policies: Policy,
+        count: CountMode = CountMode.ALL,
+        failure_statuses: Iterable[int] = frozenset({401, 403}),
+    ) -> None: ...
 ```
 
 A named group of 1 to 5 policies whose counters are shared by every endpoint decorated

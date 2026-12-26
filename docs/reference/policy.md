@@ -2,12 +2,23 @@
 
 ## `Policy`
 
-```python
-Policy(
-    key_by, *rules,
-    on_limit_exceeded=Reject(), on_cache_failure=OnCacheFailure.FAIL_CLOSED,
-    reset_on_success=False, name=None,
-)
+```python title="Signature"
+from fastapi_heimdall.actions import Action, Reject
+from fastapi_heimdall.identity import Identity
+from fastapi_heimdall.policy import OnCacheFailure
+from fastapi_heimdall.rules import Rule
+
+
+class Policy:
+    def __init__(
+        self,
+        key_by: Identity,
+        *rules: Rule,
+        on_limit_exceeded: Action = Reject(),
+        on_cache_failure: OnCacheFailure = OnCacheFailure.FAIL_CLOSED,
+        reset_on_success: bool = False,
+        name: str | None = None,
+    ) -> None: ...
 ```
 
 | Argument | Meaning |

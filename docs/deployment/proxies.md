@@ -33,7 +33,7 @@ For other servers, see their documentation on proxy headers.
     Don't write a custom identity that reads `X-Forwarded-For`:
 
     ```python
-    Identity("ip", lambda ctx: ctx.headers["x-forwarded-for"])   # don't
+    Identity("forwarded_ip", lambda ctx: ctx.headers["x-forwarded-for"])   # don't
     ```
 
     Anyone can send that header, with any value, a different one on every request, and

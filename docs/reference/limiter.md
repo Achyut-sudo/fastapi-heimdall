@@ -2,13 +2,28 @@
 
 ## `RateLimiter`
 
-```python
-RateLimiter(
-    storage, prefix, *,
-    default_policy=None, default_budget=None, exempt=None,
-    long_keys=False,
-    logger_name=None,
-)
+```python title="Signature"
+from collections.abc import Awaitable, Callable
+from typing import Literal
+
+from fastapi_heimdall.budget import Budget
+from fastapi_heimdall.identity import IdentityContext
+from fastapi_heimdall.policy import Policy
+from fastapi_heimdall.storage import Storage
+
+
+class RateLimiter:
+    def __init__(
+        self,
+        storage: Storage,
+        prefix: str,
+        *,
+        default_policy: Policy | None = None,
+        default_budget: Budget | None = None,
+        exempt: Callable[[IdentityContext], bool | Awaitable[bool]] | None = None,
+        long_keys: bool = False,
+        logger_name: str | Literal[False] | None = None,
+    ) -> None: ...
 ```
 
 | Argument | Type | Meaning |
