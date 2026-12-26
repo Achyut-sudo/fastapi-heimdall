@@ -7,7 +7,7 @@ from starlette.routing import Route
 from fastapi_heimdall import RateLimiter
 from fastapi_heimdall.budget import Budget
 from fastapi_heimdall.checks import CheckResult
-from fastapi_heimdall.contants import LimitContants
+from fastapi_heimdall.constants import LimitConstants
 from fastapi_heimdall.enums import CountMode, KeyScopes
 from fastapi_heimdall.errors import HeimdallError, HeimdallRuntimeError, InvalidFailureStatusError
 from fastapi_heimdall.identity import IP
@@ -16,7 +16,7 @@ from fastapi_heimdall.policy import Policy
 from fastapi_heimdall.policy_set import PolicySet
 from fastapi_heimdall.rules import MinuteRule
 
-TAG = LimitContants.ENDPOINT_METHOD_TAG_NAME
+TAG = LimitConstants.ENDPOINT_METHOD_TAG_NAME
 
 
 class FakeStorage:
@@ -146,7 +146,7 @@ class TestEndpointLimit:
         assert limit.scope is KeyScopes.ENDPOINT
         assert limit.routes == frozenset()
         assert limit.templates == frozenset()
-        assert limit.freezed is False
+        assert limit.frozen is False
         assert limit.is_enabled is True
 
     @pytest.mark.parametrize("limiter", [None, "limiter", object()])
@@ -320,7 +320,7 @@ class TestRoutes:
 
     def test_no_routes_after_bind(self):
         limit = frozen_limit()
-        assert limit.freezed is True
+        assert limit.frozen is True
         with pytest.raises(HeimdallRuntimeError, match="the limit is frozen after bind"):
             serve(limit, "/items", "POST")
 

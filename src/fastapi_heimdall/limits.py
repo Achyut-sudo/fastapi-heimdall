@@ -12,7 +12,7 @@ from fastapi_heimdall.enums import OnCacheFailure
 from fastapi_heimdall.errors import HeimdallRuntimeError
 from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.errors import HeimdallValueError
-from fastapi_heimdall.contants import KeyConstants, LimitContants
+from fastapi_heimdall.constants import KeyConstants, LimitConstants
 from fastapi_heimdall.policy_set import PolicySet
 from fastapi_heimdall.statuses import validate_failure_statuses
 from fastapi_heimdall.utils import check_exempt_value
@@ -101,14 +101,14 @@ class _Limit(ABC) :
             )
         check_exempt_value(exempt, self.owner)
         
-    def _freeze_gaurd(exception_message) :
+    def _freeze_guard(exception_message) :
 
         def outer_wrapper(func) : 
 
             @wraps(func)
             def func_wrapper(self,*args,**kwargs) :
 
-                if self.freezed :
+                if self.frozen :
                     raise HeimdallRuntimeError(f"{self.owner}: {exception_message}")
 
                 return func(self,*args,**kwargs)
@@ -117,11 +117,11 @@ class _Limit(ABC) :
 
         return outer_wrapper
 
-    @_freeze_gaurd("cannot enable: the limit is frozen after bind")
+    @_freeze_guard("cannot enable: the limit is frozen after bind")
     def enable(self) :
         self._enabled = True
 
-    @_freeze_gaurd("cannot disable: the limit is frozen after bind")
+    @_freeze_guard("cannot disable: the limit is frozen after bind")
     def disable(self) :
         self._enabled = False 
 
@@ -145,7 +145,7 @@ class _Limit(ABC) :
         return self._exempt
 
     @property
-    def freezed(self) -> bool :
+    def frozen(self) -> bool :
         return self._limiter.bound
 
     @property
@@ -165,7 +165,7 @@ class _Limit(ABC) :
     def limiter(self) -> RateLimiter :
         return self._limiter
 
-    @_freeze_gaurd("cannot add route: the limit is frozen after bind")
+    @_freeze_guard("cannot add route: the limit is frozen after bind")
     def add_route(self, route_template : str, starlette_route : Route, method: str) -> None :
 
         if not isinstance(route_template,str)  :
@@ -185,7 +185,7 @@ class _Limit(ABC) :
             )
         self._routes[key] = route_obj
 
-    @_freeze_gaurd("cannot add routes: the limit is frozen after bind")
+    @_freeze_guard("cannot add routes: the limit is frozen after bind")
     def add_routes(self, route_template : str, starlette_route : Route) -> None :
         for method in starlette_route.methods or () :
             self.add_route(route_template,starlette_route,method)
@@ -219,17 +219,17 @@ class _Limit(ABC) :
     def on_cache_failure(self) ->OnCacheFailure :
         ... 
 
-    @_freeze_gaurd("cannot tag the endpoint: limit has been frozen after bind")
+    @_freeze_guard("cannot tag the endpoint: limit has been frozen after bind")
     def _inject(self) :
 
-        existing = getattr(self._function, LimitContants.ENDPOINT_METHOD_TAG_NAME, None)
+        existing = getattr(self._function, LimitConstants.ENDPOINT_METHOD_TAG_NAME, None)
         if existing is not None and existing is not self :
             raise HeimdallValueError(
                 f"{self.owner}: already has a rate limit; an endpoint can have only one "
                 f"@rate_limit or @shared_rate_limit decorator"
             )
 
-        object.__setattr__(self._function,LimitContants.ENDPOINT_METHOD_TAG_NAME,self) 
+        object.__setattr__(self._function,LimitConstants.ENDPOINT_METHOD_TAG_NAME,self) 
 
     def contains_route(self,starlette_route : Route , method : str) :
 

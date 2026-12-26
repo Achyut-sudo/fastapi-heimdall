@@ -1,9 +1,9 @@
 from typing import Any
 from typing import TYPE_CHECKING
 
-from fastapi_heimdall.contants import PolicyConstants
-from fastapi_heimdall.contants import RateLimitedErrorConstants
-from fastapi_heimdall.contants import StorageUnavailableErrorConstants
+from fastapi_heimdall.constants import PolicyConstants
+from fastapi_heimdall.constants import RateLimitedErrorConstants
+from fastapi_heimdall.constants import StorageUnavailableErrorConstants
 
 __all__ = [
     "ExemptResolverError",

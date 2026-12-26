@@ -16,7 +16,7 @@ from starlette.types import Receive
 from starlette.types import Scope
 from starlette.types import Send
 
-from fastapi_heimdall.contants import LimitContants
+from fastapi_heimdall.constants import LimitConstants
 from fastapi_heimdall.errors import HeimdallRuntimeError
 from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.errors import HeimdallValueError
@@ -162,7 +162,7 @@ def _walk(app: Starlette) -> Iterator[tuple[Route,str]] :
 def _collect_decorated_endpoints(app: Starlette) ->Iterator[_FoundEndpoint] :
 
         for route,route_path in _walk(app) :
-            limit = getattr(route.endpoint, LimitContants.ENDPOINT_METHOD_TAG_NAME, None)
+            limit = getattr(route.endpoint, LimitConstants.ENDPOINT_METHOD_TAG_NAME, None)
             if limit is None :
                 continue
 

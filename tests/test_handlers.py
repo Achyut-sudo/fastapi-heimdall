@@ -3,7 +3,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
-from fastapi_heimdall.contants import MissingIdentityErrorConstants, RateLimitedErrorConstants
+from fastapi_heimdall.constants import MissingIdentityErrorConstants, RateLimitedErrorConstants
 from fastapi_heimdall.errors import MissingIdentity, RateLimitedError
 from fastapi_heimdall.handlers import (
     install_default_handlers,

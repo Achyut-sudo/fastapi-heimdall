@@ -3982,7 +3982,7 @@ DECIDED: B - internal, not public (Decision 46 keeps endpoint limits object-free
                      as PURGE allowed); hashable, equal by (template, method)
   _Limit (base)      function, qualname (module.qualname), owner ("endpoint
                      '<qualname>'", the prefix of every error message), exempt,
-                     routes (a set of _Route), templates, freezed;
+                     routes (a set of _Route), templates, frozen;
                      add_route(template, method), freeze(), inject_self();
                      abstract: scope, scope_value(route), policies, count,
                      failure_statuses
@@ -4008,7 +4008,7 @@ DECIDED: B - internal, not public (Decision 46 keeps endpoint limits object-free
 
   Tagging (replaces an id-based registry):
     - inject_self() sets the limit itself on the function as the attribute
-      LimitContants.ENDPOITNT_METHOD_TAG_NAME ("__heimdall_limit__"); bind finds a
+      LimitConstants.ENDPOINT_METHOD_TAG_NAME ("__heimdall_limit__"); bind finds a
       route's limit with getattr(route.endpoint, tag)
     - called by the decorator once the limit is fully built, so a limit that fails
       validation never leaves a tag; the tag must end on the function FastAPI
@@ -4078,7 +4078,7 @@ DECIDED: C - KeySettings, in settings.py (no limiter import):
   keys.py builds every key of a request from (route, settings, policy, limit, ctx):
   scope from limit.scope_value(route) (49, 62), key part from
   policy.key_by.key_name(settings.use_code), the value part per request, suffixes in
-  builder order (_PoliyKeyOrders). Until the unhashed encoding is decided,
+  builder order (_PolicyKeyOrders). Until the unhashed encoding is decided,
   hash_value=False is refused with an error when keys are built.
 ```
 
@@ -4245,7 +4245,7 @@ DECIDED: B - one documented path per public name.
   fastapi_heimdall (root)     RateLimiter only, once limiter.py exists; empty until then
   Rules:
     - every namespace declares its public names in __all__; internal modules (keys,
-      limits, utils, contants, enums, policy_set, statuses, windows) have none and
+      limits, utils, constants, enums, policy_set, statuses, windows) have none and
       are not part of the public API
     - __module__ of a re-exported class matches its namespace (52's sibling rule:
       fastapi_heimdall.identity.Identity, fastapi_heimdall.actions.Lockout), so
@@ -4916,7 +4916,7 @@ Pros / Cons:
                     script_keys gives the Lua KEYS directly
                   + the checks only describe limits and actions
                   - a storage must ask PolicyCheck for a key; it never reads the
-                    private lookup (_PoliyKeyOrders) itself
+                    private lookup (_PolicyKeyOrders) itself
 
 DECIDED: B, in checks.py (storage.py keeps only the Storage protocol):
   - Names end in "Check" (not "Dto"): they are what the storage must check and

@@ -598,7 +598,7 @@ class Scored(BaseModel):
 
 class TestSupportedValueTypes:
     def test_list_lives_in_constants(self):
-        from fastapi_heimdall.contants import IdentityConstants
+        from fastapi_heimdall.constants import IdentityConstants
 
         assert set(IdentityConstants.SUPPORTED_VALUE_TYPES) == {str, int, uuid.UUID, StrEnum, IntEnum}
         assert IdentityConstants.SUPPORTED_VALUE_TYPES == tuple(IdentityConstants.VALUE_CONVERTERS)
@@ -779,7 +779,7 @@ class TestCompositeCollisions:
             IP | IP.from_argument("client_ip")
 
     def test_component_count_cap(self):
-        from fastapi_heimdall.contants import IdentityConstants
+        from fastapi_heimdall.constants import IdentityConstants
 
         identity = IP
         for index in range(IdentityConstants.MAX_COMPONENTS - 1):
@@ -790,7 +790,7 @@ class TestCompositeCollisions:
         assert info.value.maximum == IdentityConstants.MAX_COMPONENTS
 
     def test_cap_checked_in_from_components(self):
-        from fastapi_heimdall.contants import IdentityConstants
+        from fastapi_heimdall.constants import IdentityConstants
 
         components = tuple(
             Identity.from_header(f"h{index}").components[0]

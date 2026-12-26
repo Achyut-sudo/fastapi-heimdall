@@ -4,9 +4,9 @@ from types import MappingProxyType
 
 from fastapi_heimdall.actions import EscalatingLockout
 from fastapi_heimdall.actions import Reject
-from fastapi_heimdall.contants import KeyConstants
+from fastapi_heimdall.constants import KeyConstants
 from fastapi_heimdall.enums import KeyScopes
-from fastapi_heimdall.enums import _PoliyKeyOrders
+from fastapi_heimdall.enums import _PolicyKeyOrders
 from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.errors import HeimdallValueError
 from fastapi_heimdall.identity.context import IdentityContext
@@ -36,7 +36,7 @@ def identity_hash(resolved : str) -> str :
 @dataclass(frozen=True, slots=True)
 class PolicyKeys :
 
-    keys : MappingProxyType[_PoliyKeyOrders,str]
+    keys : MappingProxyType[_PolicyKeyOrders,str]
 
     __key_builder_method_prefix = "build_key_for_"
 
@@ -53,9 +53,9 @@ class PolicyKeys :
 
         enum = None 
         try :
-            enum = _PoliyKeyOrders(enum_value)
+            enum = _PolicyKeyOrders(enum_value)
         except ValueError :
-            raise HeimdallValueError(f"no _PoliyKeyOrders  enum found for {enum_value}")
+            raise HeimdallValueError(f"no _PolicyKeyOrders  enum found for {enum_value}")
 
         return enum
 
@@ -80,7 +80,7 @@ class PolicyKeys :
             cls.__BUILDERS = MappingProxyType(
                 {
                     enum : cls.__get_method_name(enum)
-                    for enum in _PoliyKeyOrders
+                    for enum in _PolicyKeyOrders
                 }
             )
 
@@ -177,15 +177,15 @@ class PolicyKeys :
 
     @property
     def minute_rule_key(self) -> str | None  :
-        return self.keys.get(_PoliyKeyOrders.MINUTE_RULE,None)
+        return self.keys.get(_PolicyKeyOrders.MINUTE_RULE,None)
 
     @property
     def hour_rule_key(self) -> str | None  :
-        return self.keys.get(_PoliyKeyOrders.HOUR_RULE,None)
+        return self.keys.get(_PolicyKeyOrders.HOUR_RULE,None)
 
     @property
     def day_rule_key(self) -> str | None :
-        return self.keys.get(_PoliyKeyOrders.DAY_RULE,None)
+        return self.keys.get(_PolicyKeyOrders.DAY_RULE,None)
 
     @property
     def rules(self) -> tuple[str, ...] :
@@ -201,11 +201,11 @@ class PolicyKeys :
 
     @property
     def lockout(self) -> str | None :
-        return self.keys.get(_PoliyKeyOrders.LOCKOUT)
+        return self.keys.get(_PolicyKeyOrders.LOCKOUT)
 
     @property
     def strikes(self) -> str | None :
-        return self.keys.get(_PoliyKeyOrders.STRIKE)
+        return self.keys.get(_PolicyKeyOrders.STRIKE)
 
 
 PolicyKeys.get_key_builders_method() # do not remove its valid of validation on import , fail fast 

@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from starlette.applications import Starlette
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from fastapi_heimdall.contants import LimitContants
+from fastapi_heimdall.constants import LimitConstants
 from fastapi_heimdall.enums import CountMode
 from fastapi_heimdall.errors import HeimdallRuntimeError
 from fastapi_heimdall.errors import HeimdallTypeError
@@ -24,7 +24,7 @@ class _OutcomeRecord :
     reset_checks : tuple[PolicyCheck, ...] = field(init =False,default_factory=tuple)
     count : CountMode = field(init =False,default=CountMode.ALL)
     failure_statuses : frozenset[int] = field(init =False,default_factory=frozenset)
-    storage : Storage | None  = field(init =False,default=None)        # must update later 
+    storage : Storage | None  = field(init =False,default=None)       
     logger : LoggerLike | None = field(init =False,default=None)
     _filled : bool = field(init =False,default=False)
 
@@ -103,9 +103,9 @@ class _OutcomeRecord :
     @classmethod
     def extract(cls,scope : Scope, strict : bool = True) -> _OutcomeRecord | None :
         if strict :
-            if not LimitContants.SCOPE_RECORD_KEY in scope :
+            if not LimitConstants.SCOPE_RECORD_KEY in scope :
                 raise HeimdallRuntimeError("a rate-limit record is not attached to this request's scope")    
-        record = scope.get(LimitContants.SCOPE_RECORD_KEY,None)
+        record = scope.get(LimitConstants.SCOPE_RECORD_KEY,None)
         if strict : 
             if not isinstance(record,_OutcomeRecord) :
                 raise HeimdallRuntimeError(f"a rate-limit record  must be of type : {_OutcomeRecord}, got {type(record).__name__}")
@@ -113,10 +113,10 @@ class _OutcomeRecord :
 
     @classmethod
     def attach(cls,scope : Scope) -> _OutcomeRecord :
-        if LimitContants.SCOPE_RECORD_KEY in scope :
+        if LimitConstants.SCOPE_RECORD_KEY in scope :
             raise HeimdallRuntimeError("a rate-limit record is already attached to this request's scope")
         record = _OutcomeRecord()
-        scope[LimitContants.SCOPE_RECORD_KEY] = record
+        scope[LimitConstants.SCOPE_RECORD_KEY] = record
         return record 
 
 

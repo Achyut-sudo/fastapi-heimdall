@@ -16,7 +16,7 @@ from starlette.routing import Route
 from fastapi_heimdall.budget import Budget
 from fastapi_heimdall.checks import CheckResult
 from fastapi_heimdall.checks import PolicyCheck
-from fastapi_heimdall.contants import LimitterConstants
+from fastapi_heimdall.constants import LimiterConstants
 from fastapi_heimdall.enums import CountMode
 from fastapi_heimdall.enums import OnCacheFailure
 from fastapi_heimdall.errors import DuplicateBudgetNameError
@@ -394,7 +394,7 @@ class RateLimiter :
         request_name = request_param.name if request_param is not None else None
         hidden_request = request_name is None
         if hidden_request :
-            request_name = LimitterConstants.ENDPOINT_HIDDEN_REQUEST_NAME
+            request_name = LimiterConstants.ENDPOINT_HIDDEN_REQUEST_NAME
             if request_name in signature.parameters :
                 raise HeimdallValueError(
                     f"{limit.owner}: the parameter name {request_name!r} is reserved by the rate limiter"

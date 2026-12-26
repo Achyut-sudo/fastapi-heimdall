@@ -2,7 +2,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
-from fastapi_heimdall.contants import LogConstants
+from fastapi_heimdall.constants import LogConstants
 from fastapi_heimdall.utils import check_name
 from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.errors import HeimdallValueError

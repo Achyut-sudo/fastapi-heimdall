@@ -46,7 +46,7 @@ class IdentityComponentKind(StrEnum) :
     def code(self):
         return self.__code
 
-class _PoliyKeyOrders(StrEnum) :
+class _PolicyKeyOrders(StrEnum) :
 
     MINUTE_RULE = auto()
     HOUR_RULE = auto()

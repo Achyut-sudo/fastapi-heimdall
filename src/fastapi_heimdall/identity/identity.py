@@ -1,7 +1,7 @@
 import inspect
 from typing import Self
 
-from fastapi_heimdall.contants import IdentityConstants
+from fastapi_heimdall.constants import IdentityConstants
 from fastapi_heimdall.enums import IdentityComponentKind
 from fastapi_heimdall.errors import DuplicateComponentError, DuplicateComponentNameError, IdentityComponentCountError
 from fastapi_heimdall.identity.components import (

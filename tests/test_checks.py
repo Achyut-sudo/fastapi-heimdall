@@ -29,7 +29,7 @@ from fastapi_heimdall.checks import (
     _RuleCheck,
     _RuleCheckResult,
 )
-from fastapi_heimdall.enums import ActionKind, _PoliyKeyOrders
+from fastapi_heimdall.enums import ActionKind, _PolicyKeyOrders
 from fastapi_heimdall.identity import IP, Identity, IdentityContext
 from fastapi_heimdall.keys import PolicyKeys
 from fastapi_heimdall.limits import _EndpointLimit, _Route, _SharedLimit
@@ -54,7 +54,7 @@ class FakeStorage:
 
 
 def policy_keys(*parts):
-    return PolicyKeys(MappingProxyType({_PoliyKeyOrders[part]: f"rl:s:{{t}}:{part.lower()}" for part in parts}))
+    return PolicyKeys(MappingProxyType({_PolicyKeyOrders[part]: f"rl:s:{{t}}:{part.lower()}" for part in parts}))
 
 
 def context():
@@ -88,9 +88,9 @@ class TestRuleChecks:
     @pytest.mark.parametrize(
         ("cls", "window", "lookup"),
         [
-            (MinuteRuleCheck, 60, _PoliyKeyOrders.MINUTE_RULE),
-            (HourRuleCheck, 3600, _PoliyKeyOrders.HOUR_RULE),
-            (DayRuleCheck, 86400, _PoliyKeyOrders.DAY_RULE),
+            (MinuteRuleCheck, 60, _PolicyKeyOrders.MINUTE_RULE),
+            (HourRuleCheck, 3600, _PolicyKeyOrders.HOUR_RULE),
+            (DayRuleCheck, 86400, _PolicyKeyOrders.DAY_RULE),
         ],
     )
     def test_window_and_lookup(self, cls, window, lookup):

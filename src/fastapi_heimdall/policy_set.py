@@ -1,7 +1,7 @@
 import inspect
 from typing import Self
 
-from fastapi_heimdall.contants import PolicyConstants
+from fastapi_heimdall.constants import PolicyConstants
 from fastapi_heimdall.enums import OnCacheFailure
 from fastapi_heimdall.errors import DuplicateIdentityError
 from fastapi_heimdall.errors import DuplicatePolicyNameError

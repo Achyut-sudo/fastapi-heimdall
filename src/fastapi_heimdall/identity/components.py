@@ -4,7 +4,7 @@ import inspect
 from typing import Annotated, ClassVar, NoReturn, Union, get_args, get_origin
 import types
 
-from fastapi_heimdall.contants import IdentityConstants
+from fastapi_heimdall.constants import IdentityConstants
 from fastapi_heimdall.enums import IdentityComponentKind
 from fastapi_heimdall.errors import IdentityResolverError, InvalidIdentityResolverError, MissingIdentity
 from fastapi_heimdall.identity.context import IdentityContext, Resolver, ResolverValue

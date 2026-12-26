@@ -3,7 +3,7 @@ import re
 from urllib.parse import urlparse
 from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.errors import HeimdallValueError
-from fastapi_heimdall.contants import NameConstants
+from fastapi_heimdall.constants import NameConstants
 
 
 def is_number(val: object) -> bool:
@@ -70,7 +70,7 @@ def validate_endpoint_url(v: str) -> str:
 
     # 2. Prevent path traversal segments like /api/../admin
     if ".." in parsed.path.split("/"):
-        raise HeimdallValueError(f"Path traversal not allowed in endpoitn url: {v}")
+        raise HeimdallValueError(f"Path traversal not allowed in endpoint url: {v}")
 
     # # 3. Optional: Normalize query params so ?b=2&a=1 and ?a=1&b=2 produce the same key
     # if parsed.query:

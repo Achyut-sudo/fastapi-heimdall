@@ -13,7 +13,7 @@ from fastapi_heimdall.checks import _RuleCheck
 from fastapi_heimdall.checks import _RuleCheckResult
 from fastapi_heimdall.checks import _action_check_result
 from fastapi_heimdall.checks import _rule_check_result
-from fastapi_heimdall.contants import KeyConstants
+from fastapi_heimdall.constants import KeyConstants
 
 __all__ = [
     "InMemoryStorage",

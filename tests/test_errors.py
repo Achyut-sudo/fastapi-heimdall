@@ -1,6 +1,6 @@
 import pytest
 
-from fastapi_heimdall.contants import RateLimitedErrorConstants
+from fastapi_heimdall.constants import RateLimitedErrorConstants
 from fastapi_heimdall.errors import (
     HeimdallError,
     HeimdallRuntimeError,

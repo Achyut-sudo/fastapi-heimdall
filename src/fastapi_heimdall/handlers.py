@@ -2,9 +2,9 @@ from fastapi import FastAPI
 from fastapi.requests import Request
 from fastapi.responses import JSONResponse
 
-from fastapi_heimdall.contants import MissingIdentityErrorConstants
-from fastapi_heimdall.contants import RateLimitedErrorConstants
-from fastapi_heimdall.contants import StorageUnavailableErrorConstants
+from fastapi_heimdall.constants import MissingIdentityErrorConstants
+from fastapi_heimdall.constants import RateLimitedErrorConstants
+from fastapi_heimdall.constants import StorageUnavailableErrorConstants
 from fastapi_heimdall.errors import MissingIdentity
 from fastapi_heimdall.errors import RateLimitedError
 from fastapi_heimdall.errors import StorageUnavailableError

@@ -13,12 +13,12 @@ from fastapi_heimdall.outcome import _OutcomeMiddleware, _OutcomeRecord
 from types import MappingProxyType
 
 from fastapi_heimdall.checks import MinuteRuleCheck, PolicyCheck, RejectActionCheck
-from fastapi_heimdall.enums import _PoliyKeyOrders
+from fastapi_heimdall.enums import _PolicyKeyOrders
 from fastapi_heimdall.keys import PolicyKeys
 
 
 def minute_check(key, reset_on_success=False):
-    keys = PolicyKeys(MappingProxyType({_PoliyKeyOrders.MINUTE_RULE: key}))
+    keys = PolicyKeys(MappingProxyType({_PolicyKeyOrders.MINUTE_RULE: key}))
     return PolicyCheck("policy", keys, (MinuteRuleCheck(5),), RejectActionCheck(), reset_on_success)
 
 

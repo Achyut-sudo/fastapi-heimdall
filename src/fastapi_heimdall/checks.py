@@ -8,7 +8,7 @@ from fastapi_heimdall.actions import EscalatingLockout
 from fastapi_heimdall.actions import LockoutAction
 from fastapi_heimdall.actions import Reject
 from fastapi_heimdall.enums import ActionKind
-from fastapi_heimdall.enums import _PoliyKeyOrders
+from fastapi_heimdall.enums import _PolicyKeyOrders
 from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.errors import HeimdallValueError
 from fastapi_heimdall.identity.context import IdentityContext
@@ -66,7 +66,7 @@ def _is_positive_int(value : object) -> bool :
 class _RuleCheck(ABC):
 
     limit : int
-    _lookup_key : ClassVar[_PoliyKeyOrders]
+    _lookup_key : ClassVar[_PolicyKeyOrders]
     _window : ClassVar[Window]
 
     def __post_init__(self) :
@@ -83,21 +83,21 @@ class _RuleCheck(ABC):
 @dataclass(frozen=True, slots=True)
 class MinuteRuleCheck(_RuleCheck):
 
-    _lookup_key : ClassVar[_PoliyKeyOrders] = _PoliyKeyOrders.MINUTE_RULE
+    _lookup_key : ClassVar[_PolicyKeyOrders] = _PolicyKeyOrders.MINUTE_RULE
     _window : ClassVar[Window] = Window.MINUTE
 
 
 @dataclass(frozen=True, slots=True)
 class HourRuleCheck(_RuleCheck):
 
-    _lookup_key : ClassVar[_PoliyKeyOrders] = _PoliyKeyOrders.HOUR_RULE
+    _lookup_key : ClassVar[_PolicyKeyOrders] = _PolicyKeyOrders.HOUR_RULE
     _window : ClassVar[Window] = Window.HOUR
 
 
 @dataclass(frozen=True, slots=True)
 class DayRuleCheck(_RuleCheck):
 
-    _lookup_key : ClassVar[_PoliyKeyOrders] = _PoliyKeyOrders.DAY_RULE
+    _lookup_key : ClassVar[_PolicyKeyOrders] = _PolicyKeyOrders.DAY_RULE
     _window : ClassVar[Window] = Window.DAY
 
 
@@ -105,7 +105,7 @@ class DayRuleCheck(_RuleCheck):
 class _ActionCheck(ABC) :
 
     _kind : ClassVar[ActionKind]
-    _key_lookups : ClassVar[tuple[_PoliyKeyOrders, ...]]
+    _key_lookups : ClassVar[tuple[_PolicyKeyOrders, ...]]
 
     def __post_init__(self) :
         if type(self) is _ActionCheck :
@@ -132,7 +132,7 @@ class _ActionCheck(ABC) :
 class RejectActionCheck(_ActionCheck) :
 
     _kind : ClassVar[ActionKind] = ActionKind.REJECT
-    _key_lookups : ClassVar[tuple[_PoliyKeyOrders, ...]] = ()
+    _key_lookups : ClassVar[tuple[_PolicyKeyOrders, ...]] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,7 +142,7 @@ class LockoutActionCheck(_ActionCheck) :
     report_retry_after : bool = True
 
     _kind : ClassVar[ActionKind] = ActionKind.LOCKOUT
-    _key_lookups : ClassVar[tuple[_PoliyKeyOrders, ...]] = (_PoliyKeyOrders.LOCKOUT,)
+    _key_lookups : ClassVar[tuple[_PolicyKeyOrders, ...]] = (_PolicyKeyOrders.LOCKOUT,)
 
     def __post_init__(self) :
         super(LockoutActionCheck, self).__post_init__()
@@ -162,7 +162,7 @@ class EscalateActionCheck(_ActionCheck) :
     report_retry_after : bool = True
 
     _kind : ClassVar[ActionKind] = ActionKind.ESCALATE
-    _key_lookups : ClassVar[tuple[_PoliyKeyOrders, ...]] = (_PoliyKeyOrders.LOCKOUT, _PoliyKeyOrders.STRIKE)
+    _key_lookups : ClassVar[tuple[_PolicyKeyOrders, ...]] = (_PolicyKeyOrders.LOCKOUT, _PolicyKeyOrders.STRIKE)
 
     def __post_init__(self) :
         super(EscalateActionCheck, self).__post_init__()

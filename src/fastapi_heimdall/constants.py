@@ -28,7 +28,7 @@ class RejectActionConstants :
     ACTION_NAME = "reject"
 
 
-class LockoutActionContants :
+class LockoutActionConstants :
 
     ACTION_NAME = "lockout"
 
@@ -99,12 +99,12 @@ class LogConstants :
 
     DEFAULT_LOGGER_NAME = "fastapi_heimdall"
 
-class LimitterConstants :
+class LimiterConstants :
 
     ENDPOINT_HIDDEN_REQUEST_NAME = "heimdall_request"
 
 
-class LimitContants :
+class LimitConstants :
 
     ENDPOINT_METHOD_TAG_NAME = F"__{LibraryConstants.LIBRARY_NAME}_tag__"
     SCOPE_RECORD_KEY = "fastapi_heimdall"

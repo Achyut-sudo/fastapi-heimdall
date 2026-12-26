@@ -12,7 +12,7 @@ from fastapi_heimdall.checks import PolicyCheck
 from fastapi_heimdall.checks import PolicyCheckResult
 from fastapi_heimdall.checks import _action_check_result
 from fastapi_heimdall.checks import _rule_check_result
-from fastapi_heimdall.contants import KeyConstants
+from fastapi_heimdall.constants import KeyConstants
 from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.errors import StorageUnavailableError
 

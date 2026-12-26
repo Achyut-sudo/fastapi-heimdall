@@ -4,10 +4,10 @@ import json
 import random
 from typing import ClassVar
 
-from fastapi_heimdall.contants import ActionConstants
-from fastapi_heimdall.contants import LockoutActionContants
-from fastapi_heimdall.contants import RandomLockoutActionConstants
-from fastapi_heimdall.contants import RejectActionConstants
+from fastapi_heimdall.constants import ActionConstants
+from fastapi_heimdall.constants import LockoutActionConstants
+from fastapi_heimdall.constants import RandomLockoutActionConstants
+from fastapi_heimdall.constants import RejectActionConstants
 from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.errors import HeimdallValueError
 
@@ -76,7 +76,7 @@ class Lockout(LockoutAction):
     seconds: int
     report_retry_after: bool = True
 
-    __action_name__ : ClassVar[str] =  LockoutActionContants.ACTION_NAME
+    __action_name__ : ClassVar[str] =  LockoutActionConstants.ACTION_NAME
 
     def __post_init__(self) -> None:
         _check_seconds("Lockout seconds", self.seconds)

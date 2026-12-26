@@ -3,7 +3,7 @@ from dataclasses import dataclass ,field
 from typing import ClassVar
 
 from fastapi_heimdall.actions.actions import LockoutAction, _check_report, _check_seconds, _system_random
-from fastapi_heimdall.contants import EscalatingLockoutActionConstants
+from fastapi_heimdall.constants import EscalatingLockoutActionConstants
 from fastapi_heimdall.utils import is_number
 from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.errors import HeimdallValueError
