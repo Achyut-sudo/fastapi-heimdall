@@ -1,7 +1,7 @@
 # FASTAPI-HEIMDALL - REDIS RATE LIMITER: DESIGN DECISIONS (VERSION 2)
 
 ```text
-Package: fastapi-heimdall (install) / fastapi_heimdall (import). FastAPI / Starlette + Redis 7.4+.
+Package: fastapi-heimdall (install) / fastapi_heimdall (import). FastAPI / Starlette + Redis 6.2+ (71).
 Version 1 (docs/design_v1.txt) is the frozen base. This version is
 kept consistent with every decision taken after it; earlier decisions below are
 updated in place where a later decision changed them.
@@ -14,7 +14,7 @@ The rate limiter is a STANDALONE, GENERIC package, usable by any app and
 publishable on its own. An app uses it like any third-party library.
   Library:  generic mechanisms only - policies, rules, identities, budgets, the
             decorator, the Lua scripts, configuration.
-            Targets FastAPI / Starlette + Redis 7.4+.
+            Targets FastAPI / Starlette + Redis 6.2+ (Decision 71).
   App:      everything domain-specific - its own identities (e.g. the username
             being logged into, a device cookie), policies, limits, which endpoints
             are limited.
@@ -317,6 +317,10 @@ publishable on its own. An app uses it like any third-party library.
   Decision 70 (new) - the key prefix is required (RateLimiter(storage, prefix) and KeySettings), so two
                       services sharing one Redis cannot share counters by accident.
   Updated for 70    - Decisions 20A, 50, 56A.
+  Decision 71 (new) - RedisStorage: one Lua script per check (sorted sets, Redis TIME,
+                      milliseconds), a second for settle; StorageUnavailableError for
+                      connection errors; Redis 6.2+.
+  Updated for 71    - Decisions 20C, 54, 59 (planned -> decided), the Redis version.
 ```
 
 ## CORE CONCEPTS
@@ -1997,6 +2001,7 @@ DECIDED: C - tag + discovery, endpoint part = short hash of the URL template.
 ```text
   Happens after a Redis restart or a script-cache flush.
   EVALSHA -> NOSCRIPT -> load the SAME script again (SCRIPT LOAD) -> retry once.
+  Built with redis-py's register_script, which does exactly this (Decision 71).
   Second failure -> handled like any script failure:
     before-step: on_cache_failure (Decision 2 / 11)
     after-step:  best effort (Decision 13D)
@@ -4302,7 +4307,8 @@ DECIDED: B.
   Build order: the interface and InMemoryStorage come with the non-Redis core (they
   make the decorator, exempt, bind, 401 and 429 testable); RedisStorage (keys.py, the
   Lua script, scripts.py) comes last.
-  Redis 7.4+ is needed for RedisStorage only.
+  Redis 6.2+ is needed for RedisStorage only (REVISED by Decisions 59 and 71: sorted
+  sets, no HEXPIRE).
 ```
 
 ## DECISION 55: One or two leading underscores for non-public members?
@@ -4730,7 +4736,7 @@ DECIDED: B.
     central.
 ```
 
-## DECISION 59: How are a rule's entries stored? (PLANNED - to discuss with the storage code)
+## DECISION 59: How are a rule's entries stored?
 
 ```text
 Problem: the design so far keeps one Redis HASH per rule key, one field per request
@@ -4770,7 +4776,7 @@ Pros / Cons:
                     undercount at window edges
                   Worth knowing if memory ever becomes the constraint.
 
-PLANNED: B.
+DECIDED: B (first planned; built in Decision 71).
   - one sorted set per rule key: member = request id, score = timestamp
   - per check (one atomic script): remove expired entries by score, count, decide,
     add the request id on success
@@ -4786,8 +4792,8 @@ PLANNED: B.
     never expires a fraction early
   - one clock for scores: Redis's own TIME inside the script, so app servers with
     slightly different clocks cannot disagree about what has expired
-  - consequence: Redis 7.4+ (HEXPIRE) is no longer required; CLAUDE.md and Decision
-    54 are updated when this is confirmed with the storage code
+  - consequence: Redis 7.4+ (HEXPIRE) is no longer required; Redis 6.2+ (Decision 71;
+    the script itself runs on 5.0+)
 ```
 
 ## DECISION 60: What does the limiter hand the storage, and what does it get back?
@@ -5472,4 +5478,57 @@ DECIDED: B.
   - the prefix is still checked by check_name (no ":", "{", "}" can reach a key)
   - documented: services sharing one store use different prefixes unless they are
     meant to share counters (58C)
+```
+
+## DECISION 71: How does RedisStorage work?
+
+```text
+Problem: the shared storage for production: limits that hold across worker
+  processes and servers. It implements the Storage contract (60) with the sorted-set
+  layout (59) and the key layout (69), and must behave exactly like InMemoryStorage
+  (65), only shared.
+
+DECIDED:
+  RedisStorage(client) in redis_storage.py, exported from fastapi_heimdall.storage.
+  - client: an asyncio redis client (redis.asyncio.Redis or RedisCluster), created and
+    configured by the app (URL, pool, TLS, timeouts); anything else (a sync client, a
+    URL) -> HeimdallTypeError. The library never builds connections.
+  - repr: RedisStorage(host='...', port=..., db=...) - never a password or URL (58B)
+
+  check_and_record: ONE Lua script per request (EVALSHA)
+    KEYS  every key of every policy in key order (rules, lockout, strikes - 61); all
+          share the scope hash tag, so one slot, Cluster too (69)
+    ARGV  the request id and a JSON description of the policies: [limit, window ms]
+          per rule, the action kind, the drawn durations in ms, reset_after in ms
+    flow  (Decision 11): now = Redis TIME in milliseconds (one clock for all servers);
+          per policy: trim each rule (ZREMRANGEBYSCORE -inf now-window), count (ZCARD),
+          read the oldest entry; lockout key alive (PTTL > 0) -> rejected, no action;
+          else a full rule -> its action: SET lockout PX duration; escalate: strikes
+          + 1 capped at the last step, SET strikes PX duration + reset_after (12)
+          nothing rejected -> ZADD now request_id + PEXPIRE window on every rule key
+    reply  allowed, now, and per policy: lock time, strikes, per rule count and oldest
+           score; Python builds the same CheckResult as InMemoryStorage (shared
+           helpers in checks.py, so the two storages cannot drift apart)
+  settle: a second small Lua script - ZREM the request id (refund), DEL the reset
+    policies' rule and strikes keys - one atomic call. (A script rather than MULTI /
+    EXEC: it runs the same way on a Cluster client; all keys share one slot.)
+  unlock: DEL of the given keys.
+  flush(prefix): SCAN MATCH "<prefix>:*" + UNLINK in batches (20D) - for development
+    and tests: not atomic, and on a Cluster client per node.
+  scripts: registered with register_script (EVALSHA, reload on NOSCRIPT - 20C)
+  errors (68): redis ConnectionError / TimeoutError -> StorageUnavailableError
+    ("<error type> talking to RedisStorage(host=..., port=..., db=...)"), raised from
+    the original; any other error stays itself (a script error is a bug)
+
+  Units: scores, windows, durations and TTLs in milliseconds inside Redis; results
+  rounded UP to whole seconds (a lock is never reported shorter than it is).
+  Redis versions: 6.2+ documented (sorted sets, Lua, TIME, PEXPIRE; the script runs
+  on 5.0+, where scripts may write after reading TIME); HEXPIRE is not used.
+
+  Tests: one behaviour suite runs against BOTH storages (same results); Redis-only
+  tests cover the hash tag, TTLs, escalation and locks in real time, old entries
+  leaving the window, NOSCRIPT recovery, a server that is down (503 / FAIL_OPEN), and
+  the repr. They are skipped when no Redis is reachable (HEIMDALL_TEST_REDIS_URL).
+  Checked: 4 uvicorn workers, 60 simultaneous requests, limit 10 -> exactly 10
+  allowed with RedisStorage (40 with InMemoryStorage: one count per worker).
 ```

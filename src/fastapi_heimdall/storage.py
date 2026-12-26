@@ -4,9 +4,11 @@ from fastapi_heimdall.checks import CheckResult
 from fastapi_heimdall.checks import PolicyCheck
 from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.memory_storage import InMemoryStorage
+from fastapi_heimdall.redis_storage import RedisStorage
 
 __all__ = [
     "InMemoryStorage",
+    "RedisStorage",
     "Storage",
     "check_storage",
     "is_storage",
@@ -52,4 +54,6 @@ def check_storage(obj : object) -> None :
         )
 
 
-InMemoryStorage.__module__ = __name__
+for _public in (InMemoryStorage, RedisStorage) :
+    _public.__module__ = __name__
+del _public

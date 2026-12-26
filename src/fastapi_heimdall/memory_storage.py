@@ -4,21 +4,16 @@ from collections import OrderedDict
 from collections.abc import Callable
 
 from fastapi_heimdall.checks import CheckResult
-from fastapi_heimdall.checks import DayRuleCheckResult
 from fastapi_heimdall.checks import EscalateActionCheck
-from fastapi_heimdall.checks import EscalateActionCheckResult
-from fastapi_heimdall.checks import HourRuleCheckResult
 from fastapi_heimdall.checks import LockoutActionCheck
-from fastapi_heimdall.checks import LockoutActionCheckResult
-from fastapi_heimdall.checks import MinuteRuleCheckResult
 from fastapi_heimdall.checks import PolicyCheck
 from fastapi_heimdall.checks import PolicyCheckResult
-from fastapi_heimdall.checks import RejectActionCheckResult
 from fastapi_heimdall.checks import _ActionCheckResult
 from fastapi_heimdall.checks import _RuleCheck
 from fastapi_heimdall.checks import _RuleCheckResult
+from fastapi_heimdall.checks import _action_check_result
+from fastapi_heimdall.checks import _rule_check_result
 from fastapi_heimdall.contants import KeyConstants
-from fastapi_heimdall.windows import Window
 
 __all__ = [
     "InMemoryStorage",
@@ -97,42 +92,13 @@ class InMemoryStorage :
         crnt_oldest : float | None,
         entries : OrderedDict[str, float] | None,
     ) -> _RuleCheckResult :
-
-        return_class = None
-        match(rule._window) :
-
-            case(Window.MINUTE) :
-                return_class = MinuteRuleCheckResult
-            case(Window.HOUR) :
-                return_class = HourRuleCheckResult
-            case(Window.DAY) :
-                return_class = DayRuleCheckResult
-
         count = len(entries) if entries else 0
-        return return_class(
-            limit = rule.limit,
-            remaining= max(0, rule.limit - count),
-            reset_after= 0 if crnt_oldest is None else max(0, math.ceil(crnt_oldest + rule.window - now)),
-        )
+        reset_after = 0 if crnt_oldest is None else math.ceil(crnt_oldest + rule.window - now)
+        return _rule_check_result(rule, count, reset_after)
 
     def _build_action_check_result(self, check : PolicyCheck, locked_for : int, now : float) -> _ActionCheckResult :
-
-        match(check.action) :
-
-            case(EscalateActionCheck()) :
-                return EscalateActionCheckResult(
-                    strikes=self._strike_count(check.strikes_key, now),
-                    locked_for=locked_for,
-                    report_retry_after=check.action.report_retry_after,
-                )
-
-            case(LockoutActionCheck()) :
-                return LockoutActionCheckResult(
-                    locked_for=locked_for,
-                    report_retry_after=check.action.report_retry_after,
-                )
-
-        return RejectActionCheckResult()
+        strikes = self._strike_count(check.strikes_key, now) if check.strikes_key is not None else 0
+        return _action_check_result(check, locked_for, strikes)
 
     async def settle(
         self,

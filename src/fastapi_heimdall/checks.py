@@ -454,6 +454,34 @@ class PolicyCheckResult :
             raise HeimdallTypeError(f"PolicyCheckResult: action must be an action check result, got {type(self.action).__name__}")
 
 
+_RULE_CHECK_RESULTS : dict[Window, type[_RuleCheckResult]] = {
+    Window.MINUTE : MinuteRuleCheckResult,
+    Window.HOUR : HourRuleCheckResult,
+    Window.DAY : DayRuleCheckResult,
+}
+
+
+def _rule_check_result(rule : _RuleCheck, count : int, reset_after : int) -> _RuleCheckResult :
+    return _RULE_CHECK_RESULTS[rule._window](
+        limit=rule.limit,
+        remaining=max(0, rule.limit - count),
+        reset_after=max(0, reset_after),
+    )
+
+
+def _action_check_result(check : PolicyCheck, locked_for : int, strikes : int) -> _ActionCheckResult :
+    action = check.action
+    if isinstance(action, EscalateActionCheck) :
+        return EscalateActionCheckResult(
+            strikes=strikes,
+            locked_for=locked_for,
+            report_retry_after=action.report_retry_after,
+        )
+    if isinstance(action, LockoutActionCheck) :
+        return LockoutActionCheckResult(locked_for=locked_for, report_retry_after=action.report_retry_after)
+    return RejectActionCheckResult()
+
+
 @dataclass(frozen=True, slots=True)
 class CheckResult :
 
