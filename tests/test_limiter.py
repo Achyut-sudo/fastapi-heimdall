@@ -55,14 +55,20 @@ class TestConstruction:
             FakeStorage(),
             prefix="app",
             long_keys=True,
-            hash_value=False,
             logger_name="myapp.ratelimit",
-            log_values=True,
-            log_hash_values=True,
         )
-        assert limiter.key_settings == KeySettings(prefix="app", long_keys=True, hash_value=False)
+        assert limiter.key_settings == KeySettings(prefix="app", long_keys=True)
         assert limiter.log_settings.logger_name == "myapp.ratelimit"
-        assert limiter.log_settings.use_hash_values is True
+        assert limiter.log_settings.use_hash_values is False
+
+    def test_hash_value_is_not_a_setting(self):
+        with pytest.raises(TypeError, match="hash_value"):
+            RateLimiter(FakeStorage(), "app", hash_value=False)
+
+    @pytest.mark.parametrize("name", ["log_values", "log_hash_values"])
+    def test_value_logging_is_not_offered_yet(self, name):
+        with pytest.raises(TypeError, match=name):
+            RateLimiter(FakeStorage(), "app", **{name: True})
 
     def test_other_arguments_are_keyword_only(self):
         with pytest.raises(TypeError):
@@ -94,7 +100,6 @@ class TestConstruction:
             ({"prefix": "a:b"}, ValueError, "key prefix must match"),
             ({"long_keys": 1}, TypeError, "long_keys must be a bool"),
             ({"logger_name": ""}, ValueError, "logger_name must not be empty"),
-            ({"log_hash_values": True}, ValueError, "has no effect unless log_values=True"),
         ],
     )
     def test_settings_errors_come_through_unchanged(self, kwargs, error, message):

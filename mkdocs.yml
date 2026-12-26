@@ -1,0 +1,108 @@
+site_name: fastapi-heimdall
+site_description: Rate limiting for FastAPI with multiple identities per endpoint, lockouts, failure-only counting and shared budgets, atomic on Redis.
+site_url: https://achyut-sudo.github.io/fastapi-heimdall/
+repo_name: Achyut-sudo/fastapi-heimdall
+repo_url: https://github.com/Achyut-sudo/fastapi-heimdall
+edit_uri: edit/HEAD/docs/
+copyright: Copyright &copy; 2026 Achyut Madhawan. MIT License.
+
+theme:
+  name: material
+  logo: assets/mark-white.svg
+  favicon: assets/favicon-32.png
+  icon:
+    repo: fontawesome/brands/github
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - content.action.edit
+    - toc.follow
+
+extra_css:
+  - stylesheets/extra.css
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/Achyut-sudo/fastapi-heimdall
+    - icon: fontawesome/brands/python
+      link: https://pypi.org/project/fastapi-heimdall/
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+
+exclude_docs: |
+  design_v1.txt
+  design_v2.txt
+  walk.txt
+  assets/*.zip
+
+nav:
+  - Home: index.md
+  - Tutorial:
+      - First steps: tutorial/first-steps.md
+      - Identities: tutorial/identities.md
+      - Actions and lockouts: tutorial/actions.md
+      - Counting failures: tutorial/counting-failures.md
+      - Shared budgets: tutorial/budgets.md
+      - Defaults and exemptions: tutorial/defaults-and-exemptions.md
+      - Reading the usage: tutorial/rate-limit-info.md
+      - Error responses: tutorial/error-responses.md
+  - Deployment:
+      - Redis and Redis Cluster: deployment/redis.md
+      - Several workers and servers: deployment/workers.md
+      - Behind a proxy: deployment/proxies.md
+      - Storage outages: deployment/outages.md
+      - Keys and prefixes: deployment/keys.md
+      - Logging and monitoring: deployment/logging.md
+      - Security checklist: deployment/security.md
+  - Testing: testing.md
+  - API reference:
+      - reference/index.md
+      - fastapi_heimdall: reference/limiter.md
+      - policy: reference/policy.md
+      - rules: reference/rules.md
+      - identity: reference/identity.md
+      - actions: reference/actions.md
+      - budget: reference/budget.md
+      - info: reference/info.md
+      - storage: reference/storage.md
+      - errors: reference/errors.md
+  - Design: design.md
+  - Release notes: release-notes.md

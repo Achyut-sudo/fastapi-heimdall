@@ -78,11 +78,11 @@ class ExemptResolverError(HeimdallError):
 class InvalidIdentityResolverError(HeimdallError):
 
     def __init__(self,passed : Any) :
-        super().__init__(f"identity resolver must be callable(ctx: IdentityContext), got {passed}")
+        super().__init__(f"identity resolver must be a plain (not async) callable(ctx: IdentityContext), got {passed}")
         self.passed_resolver = passed
 
 class DuplicateWindowError(HeimdallValueError):
-    def __init__(self, policy_name: str, existing: Rule, duplicate: Rule) -> None:
+    def __init__(self, policy_name: str, existing: "Rule", duplicate: "Rule") -> None:
         super().__init__(
             f"policy {policy_name!r} has two rules for window {existing.window.key_name!r} "
             f"(limits {existing.limit} and {duplicate.limit}); "
@@ -139,7 +139,7 @@ class EmptyPolicySetError(HeimdallValueError):
 
 
 class DuplicateIdentityError(HeimdallValueError):
-    def __init__(self, first: Policy, second: Policy) -> None:
+    def __init__(self, first: "Policy", second: "Policy") -> None:
         super().__init__(
             f"policies {first.name!r} and {second.name!r} both use identity {first.key_by.name!r}; "
             f"every policy in a set needs a different identity, otherwise they would share counters"
@@ -149,7 +149,7 @@ class DuplicateIdentityError(HeimdallValueError):
 
 
 class DuplicatePolicyNameError(HeimdallValueError):
-    def __init__(self, first: Policy, second: Policy) -> None:
+    def __init__(self, first: "Policy", second: "Policy") -> None:
         super().__init__(
             f"two policies in the set are named {first.name!r}; policy names in a set must be "
             f"different, so errors and logs can tell them apart"
@@ -179,7 +179,7 @@ class DuplicateComponentNameError(HeimdallValueError):
 
 
 class DuplicateComponentError(HeimdallValueError):
-    def __init__(self, first: _IdentityComponent, second: _IdentityComponent) -> None:
+    def __init__(self, first: "_IdentityComponent", second: "_IdentityComponent") -> None:
     
         super().__init__(
             f"similar identity component {first.name!r} appears on either side of |; "
@@ -202,7 +202,7 @@ class PolicyCountError(HeimdallValueError):
 
 
 class IdentityKeyClashError(HeimdallValueError):
-    def __init__(self, first: Policy, second: Policy) -> None:
+    def __init__(self, first: "Policy", second: "Policy") -> None:
         signature = ", ".join(f"{kind}[{name}]" for kind, name in first.key_signature)
         super().__init__(
             f"policies {first.name!r} and {second.name!r} use identities with the same kinds and "

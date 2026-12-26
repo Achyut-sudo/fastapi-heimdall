@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse
 from fastapi_heimdall.errors import HeimdallError, HeimdallRuntimeError, HeimdallTypeError, RateLimitedError
 from fastapi_heimdall.handlers import install_default_handlers
 from fastapi_heimdall.identity import IP, Identity
-from fastapi_heimdall.keys import endpoint_route_hash
+from fastapi_heimdall.keys import endpoint_scope_hash
 from fastapi_heimdall.outcome import _OutcomeMiddleware
 from fastapi_heimdall.policy import Policy
 from fastapi_heimdall.rules import MinuteRule
@@ -289,7 +289,7 @@ class TestRequests:
         bind(app)
         test_client = client(app)
         assert [test_client.get(url).status_code for url in ("/direct", "/api/r/x", "/sub/sr/y/7")] == [200, 200, 200]
-        expected = [endpoint_route_hash(t) for t in ("/direct", "/api/r/x", "/sub/sr/y/{item_id}")]
+        expected = [endpoint_scope_hash(f"GET[{t}]") for t in ("/direct", "/api/r/x", "/sub/sr/y/{item_id}")]
         assert limiter.storage.scopes == expected
 
     def test_rejected_request(self):

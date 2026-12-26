@@ -106,11 +106,8 @@ class RateLimiter :
         default_budget : Budget | None = None , 
         default_policy : Policy | None = None,
         exempt : Callable[..., bool] | None = None,
-        hash_value : bool= True  , 
         long_keys : bool = False , 
-        logger_name : str | None | bool = None,
-        log_values : bool = False,
-        log_hash_values : bool | None = None,
+        logger_name : str | None | bool = None
     ) -> None :
         
         check_storage(storage)
@@ -128,8 +125,8 @@ class RateLimiter :
                 "endpoint); on the limiter, leave exempt=None for no exemption"
             )
 
-        key_settings = KeySettings(prefix=prefix, long_keys=long_keys, hash_value=hash_value)
-        log_settings = LogSettings(logger_name=logger_name, log_values=log_values, log_hash_values=log_hash_values)
+        key_settings = KeySettings(prefix=prefix, long_keys=long_keys)
+        log_settings = LogSettings(logger_name=logger_name)
 
         self._storage = storage
         self._key_settings = key_settings

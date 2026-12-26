@@ -4,6 +4,7 @@ from types import MappingProxyType
 
 from fastapi_heimdall.actions import EscalatingLockout
 from fastapi_heimdall.actions import Reject
+from fastapi_heimdall.constants import LimitConstants
 from fastapi_heimdall.constants import KeyConstants
 from fastapi_heimdall.enums import KeyScopes
 from fastapi_heimdall.enums import _PolicyKeyOrders
@@ -24,11 +25,26 @@ def _sha256_hex(text : str, length : int) -> str :
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:length]
 
 
-def endpoint_route_hash(route_template : str) -> str :
-    if type(route_template) is not str or not route_template.startswith("/") :
-        raise HeimdallValueError(f"route template must be a str starting with '/', got {route_template!r}")
-    validate_endpoint_url(route_template)
-    return _sha256_hex(route_template, KeyConstants.ENDPOINT_CODE_LENGTH)
+def validate_endpoint_scope(scope_value : str) :
+    if not isinstance(scope_value,str) :
+        raise HeimdallTypeError(f"endpoint scope must be a str, got {scope_value!r}")
+
+    match = LimitConstants.ENDPOINT_SCOPE_VALUE_REGEX.fullmatch(scope_value)
+    if match is None :
+        raise HeimdallValueError(f"invalid endpoint scope {scope_value!r}: expected METHOD[/path]")
+    method,endpoint = match["method"],match["endpoint"]
+    if len(method) == 0 :
+        raise HeimdallValueError(f"invalid endpoint scope {scope_value!r}: the method is empty")
+    if len(endpoint) == 0 :
+        raise HeimdallValueError(f"invalid endpoint scope {scope_value!r}: the path is empty")
+    return validate_endpoint_url(endpoint)
+
+
+def endpoint_scope_hash(scope_value : str) -> str :
+    if type(scope_value) is not str  :
+        raise HeimdallTypeError(f"scope_value must be a str, got {scope_value!r}")
+    validate_endpoint_scope(scope_value)
+    return _sha256_hex(scope_value, KeyConstants.ENDPOINT_CODE_LENGTH)
 
 def identity_hash(resolved : str) -> str :
     return _sha256_hex(resolved, KeyConstants.IDENTITY_HASH_LENGTH)
@@ -136,16 +152,11 @@ class PolicyKeys :
         identity_name = policy.key_by.key_name(use_code= False if key_settings.long_keys else True)
         value = policy.resolve(ctx)
 
-        if not key_settings.hash_value :
-            raise HeimdallValueError(
-                "hash_value=False (raw identity values in keys) is not supported yet: raw values can "
-                "contain the key's structure characters, and their encoding is not decided"
-            )
         value = identity_hash(value)
         scope = limit.scope_value(route)
     
         if limit.scope is KeyScopes.ENDPOINT : 
-            scope = endpoint_route_hash(scope)
+            scope = endpoint_scope_hash(scope)
 
         anchor = KeyConstants.JOINER.join(
             (

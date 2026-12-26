@@ -223,7 +223,7 @@ publishable on its own. An app uses it like any third-party library.
                       (inject_self, stacking guard); a limit holds many _Route
                       (template + method); bind fills and freezes them
                       (UnboundEndpointError; bind(app, strict=...)); not public.
-  Decision 50 (new) - KeySettings(prefix, long_keys, hash_value): the Redis / key
+  Decision 50 (new) - KeySettings(prefix, long_keys): the Redis / key
                       settings of a limiter, one frozen object passed to keys.py.
   Decision 51 (new) - logging: LogSettings(logger_name, log_values, log_hash_values);
                       values in logs off by default; with log_values=True,
@@ -231,6 +231,8 @@ publishable on its own. An app uses it like any third-party library.
                       logger_name None ->
                       "fastapi_heimdall", False -> off, a str -> that stdlib logger;
                       the library never configures logging; one finished string per call.
+                      RateLimiter does not take log_values / log_hash_values until
+                      the DEBUG logging exists (they stay in LogSettings).
   Updated (scope)   - the budget scope is budget[<name>] (no ":" inside a section);
                       Decisions 6, 6A, 8A, 39B, 43, 45C, 49.
   Decision 52 (new) - one root exception: every error the library raises subclasses
@@ -248,8 +250,8 @@ publishable on its own. An app uses it like any third-party library.
                       classes not meant for subclassing are marked @typing.final.
                       Refactor parked until the non-Redis core is stable.
   Decision 56 (new) - RateLimiter(storage, prefix, *, default_policy,
-                      default_budget, exempt, long_keys, hash_value, logger_name,
-                      log_values, log_hash_values): flat settings (KeySettings /
+                      default_budget, exempt, long_keys, logger_name): flat
+                      settings (KeySettings /
                       LogSettings built inside); shared_rate_limit() without a
                       budget uses default_budget.
   Updated for 56    - Decisions 6C, 20A, 47, 50, 51.
@@ -325,6 +327,12 @@ publishable on its own. An app uses it like any third-party library.
                       receives the request's per-rule usage (tightest first), or None
                       when nothing was checked; the library never adds headers.
   Updated for 72    - Decisions 61 (parked -> decided), 65E (reset_after naming closed).
+  Decision 73 (new) - hash_value removed: identity values are always hashed; raw values
+                      return as a new setting once their encoding is designed.
+  Updated for 73    - Decisions 50, 51, 56, 69.
+  Decision 74 (new) - the endpoint scope includes the HTTP method: METHOD[/template],
+                      validated, then hashed; budgets are unchanged.
+  Updated for 74    - Decisions 5D (key notes), 19, 45B, 62.
 ```
 
 ## CORE CONCEPTS
@@ -584,7 +592,7 @@ Notes:
   - Redis has no nesting: these are independent top-level keys sharing a prefix
   - No parent key; each hash is deleted on its own when its last field expires
   - Including the endpoint code in the key means counts are per endpoint (see Decision 6);
-    one code per URL template, whatever the HTTP method (see Decision 19)
+    one code per HTTP method and URL template (see Decisions 19, 74)
 
 Request flow for ONE policy (check first, all-or-nothing - see Decision 7):
   1. For each rule:  HLEN <key>  -> if count >= limit -> REJECT (write nothing)
@@ -945,6 +953,11 @@ DECIDED: One context object.
   Note: decorator wraps the endpoint, so FastAPI has already parsed and
         validated the body -> no re-reading of the request body.
         Trade-off: limit checked AFTER validation; malformed requests never count.
+  Sync only (see 47): an async resolver (async def, or an object whose __call__ is
+  async) is refused when the Identity is created (InvalidIdentityResolverError); a
+  resolver that still returns an awaitable gets it closed and the request answered
+  with IdentityResolverError (500). Async lookups belong in a FastAPI dependency,
+  read with Identity.from_argument.
 ```
 
 ## DECISION 9B: What if a resolver returns an invalid identity?
@@ -1930,12 +1943,13 @@ DECIDED: C - tag + discovery, endpoint part = short hash of the URL template.
      framework's parameter injection, so in practice it cannot go unnoticed.
 
   3. Endpoint code (the endpoint part of every key):
-       first 12 hex characters of SHA-256(route URL template)
-       e.g. "/api/auth/login" -> 0601f3f5960a
+       first 12 hex characters of SHA-256("<METHOD>[<route URL template>]") (74)
+       e.g. "POST[/api/auth/login]"
      - URL TEMPLATE, not the real URL: /users/{user_id} gives ONE code
      - full path including all prefixes; the same function mounted at two paths gets
        two codes
-     - NO HTTP method: one code per URL template
+     - the HTTP method is part of it (74): GET /items and POST /items are separate
+       endpoints with separate counters (REVISED: first planned without the method)
      - SHA-256 truncated, same function as identity values (9C, 16 hex there)
      - 12 hex = 48 bits: ~1 in 560 million chance of any collision among 1,000 endpoints
      - computed once at bind, kept in memory; logged once as a table
@@ -3582,7 +3596,7 @@ DECIDED: B.
       when a router is included, so the same suffix can exist under several routers
       (/users/... and /admin/...), each a separate endpoint with its own code and
       counters. An endpoint limit has no name of its own; the template identifies it
-      (its code is the hash of the template, no HTTP method). The endpoint FUNCTION
+      (its code is the hash of the method and the template, 74). The endpoint FUNCTION
       is not accepted: one function mounted at two paths has two codes (19).
     - unknown template -> error, never a partial match. The message suggests:
         1. registered templates that END WITH the given path (a missing prefix):
@@ -4061,25 +4075,23 @@ Pros / Cons:
                 + one object for everything the keys need
 
 DECIDED: C - KeySettings, in settings.py (no limiter import):
-  KeySettings(prefix, long_keys=False, hash_value=True)   (prefix required: Decision 70)
+  KeySettings(prefix, long_keys=False)   (prefix required: Decision 70)
     prefix      the key prefix; check_name (no ":", "{", "}" can reach the key)
     long_keys   48B: False -> one-letter kind codes (r[ip]); True -> full kind words
-    hash_value  True (default) -> the identity values are hashed (9C, 48A)
-                False -> the values go into the key unhashed, so they can be read in
-                Redis while debugging resolvers
     use_code    property: not long_keys
+  The identity values are always hashed (9C, 48A). A hash_value setting (False =
+  raw values, readable in Redis while debugging) was planned and removed by 73.
   KeySettings holds Redis / key settings only; logging has its own settings (51).
   Every field changes the keys: one setting per limiter, the same on every instance;
   switching restarts all counters and lockouts (as long_keys, 48B).
-  hash_value=False - OPEN before it is built: a raw value can contain the key's own
+  Raw values - OPEN, for a later setting: a raw value can contain the key's own
     structure characters ("{", "}", ":", "|", "["), so the unhashed form needs an
     encoding (e.g. percent-encoding) to keep keys readable and the hash tag intact;
     keys grow with the values; values (tokens, emails) become visible in Redis.
   keys.py builds every key of a request from (route, settings, policy, limit, ctx):
   scope from limit.scope_value(route) (49, 62), key part from
   policy.key_by.key_name(settings.use_code), the value part per request, suffixes in
-  builder order (_PolicyKeyOrders). Until the unhashed encoding is decided,
-  hash_value=False is refused with an error when keys are built.
+  builder order (_PolicyKeyOrders).
 ```
 
 ## DECISION 51: How does the library log?
@@ -4132,7 +4144,7 @@ DECIDED: C - LogSettings, in settings.py:
                      the logs will contain
                  Options considered: a three-mode enum (NONE / HASHED / RAW); two
                  bools with the second silently ignored; two bools with None + error
-                 (CHOSEN: mirrors KeySettings.hash_value, no silent misconfiguration)
+                 (CHOSEN: no silent misconfiguration)
                  Note: a hash is not anonymous for guessable values (IPs, emails can
                  be recovered by trying candidates) - HASHED hides values from casual
                  readers only, exactly like the Redis keys themselves.
@@ -4150,8 +4162,14 @@ DECIDED: C - LogSettings, in settings.py:
   Levels: DEBUG resolved keys (values only with log_values=True); WARNING unused
   budgets (44B), Redis failures with FAIL_OPEN; ERROR real failures.
   logger_name=False also silences warnings - documented.
-  KeySettings.hash_value and LogSettings.log_values are independent: values can be
-  raw in Redis but not in logs, or the other way round.
+  Not built yet: the DEBUG lines (resolved keys) and the unused-budget warning (44B).
+  Until the DEBUG lines exist, log_values and log_hash_values stay in LogSettings (with
+  their validation) but RateLimiter does not take them: an option that changes nothing
+  is not offered; they return as RateLimiter arguments with the DEBUG logging.
+  The NullHandler means a library warning is only seen once the app configures logging
+  (uvicorn configures its own loggers, not the root one) - documented.
+  Logging is independent of the keys: values are always hashed in Redis (73), and
+  log_values decides separately whether logs show them (hashed or raw).
   Later: RateLimiter(logger=...) may also take a logger OBJECT satisfying the
   LoggerLike protocol (debug / info / warning / error); a str keeps meaning
   logging.getLogger(name).
@@ -4389,8 +4407,8 @@ DECIDED: B.
       default_policy=None,              @rate_limit() without policies (6D, 27)
       default_budget=None,              @shared_rate_limit() without a budget (56B)
       exempt=None,                      None or a callable (47)
-      long_keys=False, hash_value=True,                       -> KeySettings (50)
-      logger_name=None, log_values=False, log_hash_values=None, -> LogSettings (51)
+      long_keys=False,                                        -> KeySettings (50)
+      logger_name=None,                                       -> LogSettings (51)
   )
   - KeySettings / LogSettings are still built inside (keys.py takes KeySettings);
     their own checks raise their own errors - not re-wrapped: wrapping would hide the
@@ -4959,13 +4977,13 @@ Pros / Cons:
                        the first {...} becomes the Redis Cluster hash tag (all
                        callers of an endpoint on one slot), ":" shifts the sections
                      - safe only with an encoding, the same open question as
-                       hash_value=False (50)
+                       raw identity values (50, 73)
   Both hashed (C)    - budget keys lose readability for nothing
 
 DECIDED: A.
-  - The scope comes from limit.scope_value(route): the raw template for an endpoint,
-    budget[<name>] for a budget (49). keys.py hashes only the endpoint template
-    (endpoint_route_hash: 12 hex); the budget scope is used as it is.
+  - The scope comes from limit.scope_value(route): METHOD[/template] for an endpoint (74),
+    budget[<name>] for a budget (49). keys.py hashes only the endpoint scope
+    (endpoint_scope_hash of METHOD[/template], 74: 12 hex); the budget scope is used as it is.
   - long_keys switches only the identity kind words (48B); it never changes the scope.
   - Rule keys end in the window name (:minute, :hour, :day).
   - A Reject policy has no lockout key; after switching a policy from Lockout to
@@ -5631,4 +5649,80 @@ Problem: an endpoint may want to know how much room the caller has left, e.g. to
   CheckResult, injection in a real app (allowed, exempt, disabled, FAIL_OPEN, a
   rejected request, a sync endpoint with a body), hidden from FastAPI and OpenAPI,
   and every annotation rule.
+```
+
+
+## DECISION 73: Does the limiter offer unhashed identity values?
+
+```text
+Problem: RateLimiter and KeySettings took hash_value (Decision 50), but raw values were
+  never built: their encoding is open (50). hash_value=False was accepted at
+  construction and refused when keys were built, so an app with it started normally
+  and then answered every rate-limited request with a 500. Every other bad setting
+  fails at startup.
+
+Options:
+  A) Refuse hash_value=False at construction (in KeySettings)
+  B) Remove hash_value until raw values are built
+  C) Build raw values now (an encoding such as percent-encoding)
+  D) Keep it as it is
+Pros / Cons:
+  A  + fails at startup; the parameter is ready for later
+     - a public parameter with one legal value and no effect
+  B  + the API only offers what works; less code
+     + adding the keyword later is not a breaking change
+     - Decisions 50 / 56 change
+  C  - an open design question (readable tokens and emails in Redis) for a debugging
+       convenience
+  D  - a setting that silently breaks every request
+
+DECIDED: B. hash_value is removed from RateLimiter and KeySettings; identity values
+  are always hashed. RateLimiter(..., hash_value=...) is a TypeError (unexpected
+  keyword) at startup. Raw values return as a new decision once their encoding is
+  designed. Logging (51: log_values, log_hash_values) is unaffected.
+```
+
+
+## DECISION 74: Is the HTTP method part of an endpoint's counters?
+
+```text
+Problem: the endpoint scope was the hash of the route template alone (19). Two
+  endpoints on the same path with different methods - @app.get("/items") and
+  @app.post("/items"), each with its own rate_limit - got the SAME keys when their
+  policies used the same identity: three GETs used up a POST limit of 3, and a strict
+  POST limit capped a generous GET limit. Nobody asked them to share; sharing is what
+  budgets are for, and a budget is named on purpose.
+
+Options:
+  A1) The request's method in the scope: METHOD[/template]
+  A2) The route's method set in the scope: GET,POST[/template] for one route serving
+      both
+  B)  Keep it, and document it
+  C)  Refuse two rate_limits on one path with the same identity, at bind
+Pros / Cons:
+  A1 + every (method, template) pair has its own counters; one small change
+     - one route serving several methods (api_route(..., methods=["GET", "POST"])) gets
+       a count per method, so its limit applies to each method; GET + HEAD declared on
+       one route count separately
+  A2 + one rate_limit = exactly one ledger, also for multi-method routes
+     - the methods come from the route, not the request: more code
+  B  - limits break silently in a common REST shape
+  C  - GET and POST on one path could never have separate limits on one identity
+
+DECIDED: A1.
+  - _EndpointLimit.scope_value(route) -> "METHOD[/template]"
+    (LimitConstants.ENDPOINT_SCOPE_VALUE_PATTERN); the method comes from the _Route,
+    which stores it upper-cased
+  - keys.py: validate_endpoint_scope checks the value against
+    LimitConstants.ENDPOINT_SCOPE_VALUE_REGEX (an HTTP token in upper case, then a path
+    in brackets; the path characters contain no brackets, so the split is
+    unambiguous) and validates the path with validate_endpoint_url (no full URL, no
+    "..") before endpoint_scope_hash hashes it: 12 hex, as before
+  - a bad scope -> HeimdallValueError("invalid endpoint scope ...: expected
+    METHOD[/path]"); a non-str -> HeimdallTypeError
+  - budgets are unchanged: budget[<name>] holds every method of every endpoint that
+    uses the budget - the budget is the ledger
+  - accepted: a multi-method route counts per method; an app wanting one count across
+    methods uses a budget
+  - every endpoint key changes once (no release had shipped)
 ```

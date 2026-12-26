@@ -1,0 +1,39 @@
+:root {
+  --heimdall-indigo: #2a2370;
+  --heimdall-amber: #f5a314;
+}
+
+[data-md-color-primary="custom"] {
+  --md-primary-fg-color: var(--heimdall-indigo);
+  --md-primary-fg-color--light: #4a42a0;
+  --md-primary-fg-color--dark: #1c1750;
+}
+
+[data-md-color-accent="custom"] {
+  --md-accent-fg-color: var(--heimdall-amber);
+  --md-accent-fg-color--transparent: rgba(245, 163, 20, 0.1);
+}
+
+[data-md-color-scheme="slate"][data-md-color-primary="custom"] {
+  --md-typeset-a-color: #b3acff;
+}
+
+.hero-logo {
+  display: block;
+  max-width: 520px;
+  margin: 1rem auto 0.5rem;
+}
+
+.hero-tagline {
+  text-align: center;
+  font-size: 1.15rem;
+  margin-bottom: 1.5rem;
+}
+
+.hero-badges {
+  text-align: center;
+}
+
+.md-typeset h1.hero-title {
+  display: none;
+}

@@ -9,7 +9,7 @@ from fastapi_heimdall.settings import KeySettings, LoggerLike, LogSettings, _NoO
 class TestKeySettings:
     def test_defaults(self):
         settings = KeySettings(prefix="h_rl")
-        assert (settings.prefix, settings.long_keys, settings.hash_value) == ("h_rl", False, True)
+        assert (settings.prefix, settings.long_keys) == ("h_rl", False)
         assert settings.use_code is True
 
     def test_long_keys_turns_codes_off(self):
@@ -20,7 +20,7 @@ class TestKeySettings:
         with pytest.raises(ValueError, match="key prefix must"):
             KeySettings(prefix=prefix)
 
-    @pytest.mark.parametrize("field", ["long_keys", "hash_value"])
+    @pytest.mark.parametrize("field", ["long_keys"])
     @pytest.mark.parametrize("value", [1, "yes", None])
     def test_flags_must_be_bools(self, field, value):
         with pytest.raises(TypeError, match=f"{field} must be a bool"):

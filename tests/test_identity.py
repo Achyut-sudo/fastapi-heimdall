@@ -280,6 +280,47 @@ class TestCustom:
         with pytest.raises(TypeError):
             Identity("tenant", lambda ctx: "x", **flags)
 
+    def test_async_function_refused(self):
+        async def resolver(ctx):
+            return "acme"
+
+        with pytest.raises(InvalidIdentityResolverError, match=r"must be a plain \(not async\) callable"):
+            Identity("tenant", resolver)
+
+    def test_object_with_async_call_refused(self):
+        class Resolver:
+            async def __call__(self, ctx):
+                return "acme"
+
+        with pytest.raises(InvalidIdentityResolverError, match=r"must be a plain \(not async\) callable"):
+            Identity("tenant", Resolver())
+
+    def test_object_with_sync_call_accepted(self):
+        class Resolver:
+            def __call__(self, ctx):
+                return "acme"
+
+        assert Identity("tenant", Resolver()).resolve(make_ctx()) == framed("acme")
+
+    def test_returned_coroutine_is_500_and_closed(self):
+        async def lookup():
+            return "acme"
+
+        coroutine = lookup()
+        tenant = Identity("tenant", lambda ctx: coroutine)
+        with pytest.raises(IdentityResolverError, match="returned an awaitable; identity resolvers must be sync") as info:
+            tenant.resolve(make_ctx())
+        assert str(info.value).count("failed") == 1
+        assert inspect.getcoroutinestate(coroutine) == inspect.CORO_CLOSED
+
+    def test_returned_future_is_500(self):
+        asyncio = __import__("asyncio")
+        loop = asyncio.new_event_loop()
+        future = loop.create_future()
+        loop.close()
+        with pytest.raises(IdentityResolverError, match="returned an awaitable"):
+            Identity("tenant", lambda ctx: future).resolve(make_ctx())
+
 
 class TestComposite:
     def test_sorted_name_flags_and_resolve(self):

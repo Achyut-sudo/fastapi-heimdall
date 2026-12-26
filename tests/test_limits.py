@@ -326,12 +326,12 @@ class TestRoutes:
 
 
 class TestScopeValue:
-    def test_endpoint_scope_value_is_the_full_template_per_route(self):
+    def test_endpoint_scope_value_is_the_method_and_full_template_per_route(self):
         limit = endpoint_limit()
         serve(limit, "/items", "GET")
         serve(limit, "/products", "GET")
-        assert limit.scope_value(_Route("/items", "GET")) == "/items"
-        assert limit.scope_value(_Route("/products", "get")) == "/products"
+        assert limit.scope_value(_Route("/items", "GET")) == "GET[/items]"
+        assert limit.scope_value(_Route("/products", "get")) == "GET[/products]"
 
     def test_endpoint_route_must_be_served(self):
         limit = endpoint_limit()

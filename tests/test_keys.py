@@ -9,7 +9,7 @@ from fastapi_heimdall.actions import EscalatingLockout, ExponentialLockoutMode, 
 from fastapi_heimdall.budget import Budget
 from fastapi_heimdall.checks import CheckResult
 from fastapi_heimdall.identity import IP, Identity, IdentityContext
-from fastapi_heimdall.keys import PolicyKeys, endpoint_route_hash, identity_hash
+from fastapi_heimdall.keys import PolicyKeys, endpoint_scope_hash, identity_hash, validate_endpoint_scope
 from fastapi_heimdall.limits import _EndpointLimit, _Route, _SharedLimit
 from fastapi_heimdall.policy import Policy
 from fastapi_heimdall.policy_set import PolicySet
@@ -19,6 +19,7 @@ from fastapi_heimdall.settings import KeySettings
 ESCALATING = EscalatingLockout(base=60, mode=ExponentialLockoutMode(2), max=480, reset_after=3600)
 USER = Identity.from_header("X-User", shared=False, claimed=False)
 TEMPLATE = "/users/{user_id}"
+SCOPE = f"GET[{TEMPLATE}]"
 ROUTE = _Route(TEMPLATE, "GET")
 
 
@@ -62,16 +63,28 @@ def build(policy, key_settings=None, ctx=None, limit=None):
 
 
 class TestHashes:
-    def test_endpoint_route_hash_is_12_hex_and_stable(self):
-        code = endpoint_route_hash(TEMPLATE)
+    def test_endpoint_scope_hash_is_12_hex_and_stable(self):
+        code = endpoint_scope_hash(SCOPE)
         assert re.fullmatch(r"[0-9a-f]{12}", code)
-        assert endpoint_route_hash(TEMPLATE) == code
-        assert endpoint_route_hash("/users") != code
+        assert endpoint_scope_hash(SCOPE) == code
+        assert endpoint_scope_hash("GET[/users]") != code
 
-    @pytest.mark.parametrize("template", ["users", 5, None])
-    def test_endpoint_route_hash_needs_a_template(self, template):
-        with pytest.raises(ValueError, match="route template must be a str starting with '/'"):
-            endpoint_route_hash(template)
+    def test_the_method_is_part_of_the_scope(self):
+        assert endpoint_scope_hash(f"POST[{TEMPLATE}]") != endpoint_scope_hash(SCOPE)
+
+    @pytest.mark.parametrize("scope", ["users", "/users", "GET[users]", "get[/users]", "GET[/users]x", "GET POST[/users]"])
+    def test_endpoint_scope_needs_method_and_path(self, scope):
+        with pytest.raises(ValueError, match=r"^invalid endpoint scope .*: expected METHOD\[/path\]$"):
+            endpoint_scope_hash(scope)
+
+    @pytest.mark.parametrize("scope", [5, None])
+    def test_endpoint_scope_must_be_a_str(self, scope):
+        with pytest.raises(TypeError, match="must be a str"):
+            endpoint_scope_hash(scope)
+
+    def test_endpoint_scope_path_is_validated(self):
+        with pytest.raises(ValueError, match="Path traversal not allowed"):
+            validate_endpoint_scope("GET[/a/../b]")
 
     def test_identity_hash_is_16_hex(self):
         assert re.fullmatch(r"[0-9a-f]{16}", identity_hash("7[1.2.3.4]"))
@@ -81,18 +94,18 @@ class TestHashes:
 class TestLayout:
     def test_endpoint_key(self):
         keys = build(Policy(IP, MinuteRule(5)))
-        code = endpoint_route_hash(TEMPLATE)
+        code = endpoint_scope_hash(SCOPE)
         assert keys.rules == (f"h_rl:{{{code}}}:r[ip]:{identity_hash('7[1.2.3.4]')}:minute",)
 
     def test_template_braces_never_reach_the_key(self):
         key = build(Policy(IP, MinuteRule(5))).rules[0]
         assert "user_id" not in key
         assert key.count("{") == 1 and key.count("}") == 1
-        assert key.startswith(f"h_rl:{{{endpoint_route_hash(TEMPLATE)}}}:")
+        assert key.startswith(f"h_rl:{{{endpoint_scope_hash(SCOPE)}}}:")
 
     def test_template_is_hashed_with_long_keys_too(self):
         key = build(Policy(IP, MinuteRule(5)), KeySettings(long_keys=True, prefix="h_rl")).rules[0]
-        assert key.startswith(f"h_rl:{{{endpoint_route_hash(TEMPLATE)}}}:request_based[ip]:")
+        assert key.startswith(f"h_rl:{{{endpoint_scope_hash(SCOPE)}}}:request_based[ip]:")
 
     def test_budget_scope_is_readable(self):
         policy = Policy(IP, MinuteRule(5))
@@ -142,7 +155,7 @@ class TestParts:
     def test_all_keys_share_one_hash_tag(self):
         keys = build(Policy(IP, MinuteRule(5), HourRule(20), on_limit_exceeded=ESCALATING))
         tags = {re.search(r"\{[^}]*\}", key).group() for key in keys.keys.values()}
-        assert tags == {f"{{{endpoint_route_hash(TEMPLATE)}}}"}
+        assert tags == {f"{{{endpoint_scope_hash(SCOPE)}}}"}
 
     def test_all_policies_of_one_request_share_the_hash_tag(self):
         first = build(Policy(IP, MinuteRule(5)))
@@ -162,10 +175,6 @@ class TestParts:
 
 
 class TestArguments:
-    def test_raw_values_are_refused_for_now(self):
-        with pytest.raises(ValueError, match="hash_value=False .* is not supported yet"):
-            build(Policy(IP, MinuteRule(5)), KeySettings(hash_value=False, prefix="h_rl"))
-
     def test_route_must_be_served_by_the_endpoint(self):
         policy = Policy(IP, MinuteRule(5))
         with pytest.raises(ValueError, match="is not served at"):
@@ -193,3 +202,53 @@ class TestArguments:
         arguments[argument] = "wrong"
         with pytest.raises(TypeError, match=message):
             PolicyKeys.new(**arguments)
+
+
+class TestMethodsInTheScope:
+    def serve(self, *, budget=None):
+        from fastapi import FastAPI
+
+        import fastapi_heimdall
+        from _client import make_client
+        from fastapi_heimdall.storage import InMemoryStorage
+
+        limiter = RateLimiter(InMemoryStorage(), "h_rl")
+        app = FastAPI()
+        limit = (lambda: limiter.shared_rate_limit(budget)) if budget else (lambda: limiter.rate_limit(Policy(IP, MinuteRule(2))))
+
+        @app.get("/items")
+        @limit()
+        async def read():
+            return {}
+
+        @app.post("/items")
+        @limit()
+        async def write():
+            return {}
+
+        @app.api_route("/search", methods=["GET", "POST"])
+        @limiter.rate_limit(Policy(IP, MinuteRule(2)))
+        async def search():
+            return {}
+
+        fastapi_heimdall.bind(app)
+        return make_client(app)
+
+    def test_get_and_post_on_one_path_count_separately(self):
+        with self.serve() as client:
+            reads = [client.get("/items").status_code for _ in range(3)]
+            writes = [client.post("/items").status_code for _ in range(3)]
+        assert reads == [200, 200, 429]
+        assert writes == [200, 200, 429]
+
+    def test_one_route_with_two_methods_counts_each_method(self):
+        with self.serve() as client:
+            gets = [client.get("/search").status_code for _ in range(3)]
+            posts = [client.post("/search").status_code for _ in range(3)]
+        assert gets == [200, 200, 429]
+        assert posts == [200, 200, 429]
+
+    def test_a_budget_still_shares_one_count_across_methods(self):
+        with self.serve(budget=Budget("items", Policy(IP, MinuteRule(2)))) as client:
+            codes = [client.get("/items").status_code, client.post("/items").status_code, client.get("/items").status_code]
+        assert codes == [200, 200, 429]

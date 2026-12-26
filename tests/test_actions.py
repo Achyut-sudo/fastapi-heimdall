@@ -134,6 +134,12 @@ def test_escalating_rejects_bad_values(overrides):
         escalating(**overrides)
 
 
+@pytest.mark.parametrize("jitter", [0.6, -0.1])
+def test_escalating_jitter_message(jitter):
+    with pytest.raises(ValueError, match=rf"^max_jitter must be between 0\.0 and 0\.5, got {jitter}$"):
+        escalating(max_jitter=jitter)
+
+
 @pytest.mark.parametrize("overrides", [dict(max_jitter=0), dict(mode="linear"), dict(report_retry_after=1)])
 def test_escalating_rejects_bad_types(overrides):
     with pytest.raises(TypeError):

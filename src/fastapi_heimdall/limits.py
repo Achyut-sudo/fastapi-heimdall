@@ -272,7 +272,10 @@ class _EndpointLimit(_Limit) :
             raise HeimdallTypeError(f"{self.owner}: scope_value needs a _Route, got {type(route).__name__}")
         if route not in self.routes :
             raise HeimdallValueError(f"{self.owner}: is not served at {route!r}")
-        return route.endpoint_url
+        return LimitConstants.ENDPOINT_SCOPE_VALUE_PATTERN.format(
+            endpoint=route.endpoint_url,
+            method=route.method.upper()
+        )
 
     @property
     def policies(self) -> PolicySet :

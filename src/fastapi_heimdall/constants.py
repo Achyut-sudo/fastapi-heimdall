@@ -108,6 +108,11 @@ class LimitConstants :
 
     ENDPOINT_METHOD_TAG_NAME = F"__{LibraryConstants.LIBRARY_NAME}_tag__"
     SCOPE_RECORD_KEY = "fastapi_heimdall"
+    ENDPOINT_SCOPE_VALUE_PATTERN = "{method}[{endpoint}]"
+    ENDPOINT_SCOPE_VALUE_REGEX = re.compile(
+        r"^(?P<method>[!#$%&'*+\-.^_`|~0-9A-Z]+)"
+        r"\[(?P<endpoint>/(?:[a-zA-Z0-9\-._~%!$&'()*+,;=:@{}]+/?)*)\]$"
+    )
 
 
 class RateLimitedErrorConstants :

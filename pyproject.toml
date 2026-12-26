@@ -1,16 +1,37 @@
 [project]
 name = "fastapi-heimdall"
 version = "0.1.0"
-description = "Add your description here"
+description = "Rate limiting for FastAPI: multiple identities per endpoint, lockouts, failure-only counting and shared budgets, atomic on Redis"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
-    { name = "Achyut Madhawan" }
+    { name = "Achyut Madhawan", email = "achyut.shahi.5@gmail.com" }
 ]
 requires-python = ">=3.14"
-dependencies = [
-    "fastapi>=0.168.0",
-    "redis>=8.2.0",
+keywords = ["fastapi", "starlette", "rate limit", "rate limiting", "throttling", "redis", "lockout", "brute force"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Security",
+    "Typing :: Typed",
 ]
+dependencies = [
+    "fastapi>=0.100.0",
+    "redis>=4.3.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Achyut-sudo/fastapi-heimdall"
+Documentation = "https://achyut-sudo.github.io/fastapi-heimdall/"
+Source = "https://github.com/Achyut-sudo/fastapi-heimdall"
+Issues = "https://github.com/Achyut-sudo/fastapi-heimdall/issues"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]
@@ -20,4 +41,7 @@ build-backend = "uv_build"
 dev = [
     "httpx>=0.29.0",
     "pytest>=9.2.0",
+]
+docs = [
+    "mkdocs-material>=9.8",
 ]

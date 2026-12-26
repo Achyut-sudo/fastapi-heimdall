@@ -82,7 +82,10 @@ class EscalatingLockout(LockoutAction):
             raise HeimdallTypeError("max_jitter must be a float")
 
         if not (0 <= self.max_jitter <= EscalatingLockoutActionConstants.MAX_JITTER_VALUE) :
-            raise HeimdallValueError(f"max_jitter must be betqeen {[0, EscalatingLockoutActionConstants.MAX_JITTER_VALUE]}")
+            raise HeimdallValueError(
+                f"max_jitter must be between 0.0 and {EscalatingLockoutActionConstants.MAX_JITTER_VALUE}, "
+                f"got {self.max_jitter!r}"
+            )
 
         crnt = self.base
         steps = [self.base]

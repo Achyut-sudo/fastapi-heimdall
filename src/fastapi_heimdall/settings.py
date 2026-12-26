@@ -13,7 +13,7 @@ __all__ = [
     "LoggerLike",
 ]
 
-# logging.getLogger(LogConstants.DEFAULT_LOGGER_NAME).addHandler(logging.NullHandler())
+logging.getLogger(LogConstants.DEFAULT_LOGGER_NAME).addHandler(logging.NullHandler())
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,16 +21,11 @@ class KeySettings :
 
     prefix : str
     long_keys : bool = False
-    hash_value : bool= True  
 
     def __post_init__(self) :
         check_name(self.prefix, "key prefix")
         if type(self.long_keys) is not bool :
             raise HeimdallTypeError(f"long_keys must be a bool, got {self.long_keys!r}")
-
-        if type(self.hash_value) is not bool :
-            raise HeimdallTypeError(f"hash_value must be a bool, got {self.hash_value!r}")
-
 
     @property
     def use_code(self) -> bool :

@@ -54,6 +54,17 @@ class _IdentityComponent(ABC) :
         except Exception as exc:
             raise IdentityResolverError(self.error_name, repr(exc)) from exc
 
+        if inspect.isawaitable(raw_value) :
+            if inspect.iscoroutine(raw_value) :
+                raw_value.close()
+            raise IdentityResolverError(
+                self.error_name,
+                (
+                    "returned an awaitable; identity resolvers must be sync "
+                    "- do async lookups in a FastAPI dependency and read its result with Identity.from_argument"
+                )
+            )
+
         value = self._to_str(raw_value)
 
         return IdentityConstants.COMPONENT_VALUE_PATTERN.format(
@@ -85,6 +96,15 @@ class _IdentityComponent(ABC) :
     @staticmethod
     def _verify_resolver(resolver: object) -> None:
         if not callable(resolver) :
+            raise InvalidIdentityResolverError(resolver)
+
+        is_async_resolver = False 
+        if inspect.iscoroutinefunction(resolver) :
+            is_async_resolver = True 
+        if inspect.iscoroutinefunction(getattr(resolver,"__call__",None)) :
+            is_async_resolver = True 
+
+        if is_async_resolver :
             raise InvalidIdentityResolverError(resolver)
 
         try :
