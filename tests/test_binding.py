@@ -34,7 +34,7 @@ class RecordingStorage:
         self.scopes = []
 
     async def check_and_record(self, checks, request_id):
-        self.scopes.append(checks[0].rule_keys[0].split(":")[1])
+        self.scopes.append(checks[0].rule_keys[0].split(":")[1].strip("{}"))
         if self.allowed:
             return CheckResult(True)
         locked = PolicyCheckResult("policy", (MinuteRuleCheckResult(5, 0, 30),), LockoutActionCheckResult(locked_for=30))
@@ -54,7 +54,7 @@ def handled_app():
 
 
 def make_limiter(**kwargs):
-    return RateLimiter(RecordingStorage(), **kwargs)
+    return RateLimiter(RecordingStorage(), **{"prefix": "h_rl", **kwargs})
 
 
 def templates(app):
@@ -293,7 +293,7 @@ class TestRequests:
         assert limiter.storage.scopes == expected
 
     def test_rejected_request(self):
-        limiter = RateLimiter(RecordingStorage(allowed=False))
+        limiter = RateLimiter(RecordingStorage(allowed=False), prefix="h_rl")
         app = handled_app()
         install_default_handlers(app)
 
@@ -465,7 +465,7 @@ class TestRouterIncludedTwice:
 
 class TestMountedHandlers:
     def rejecting_limiter(self):
-        return RateLimiter(RecordingStorage(allowed=False))
+        return RateLimiter(RecordingStorage(allowed=False), prefix="h_rl")
 
     def mounted_endpoint(self, limiter, sub_app, policy=POLICY):
         @sub_app.get("/x")

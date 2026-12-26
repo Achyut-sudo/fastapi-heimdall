@@ -51,7 +51,7 @@ def make_storage():
 
 class Checks:
     def __init__(self, *policies, user=b"alice", ip="1.2.3.4"):
-        limiter = RateLimiter(InMemoryStorage())
+        limiter = RateLimiter(InMemoryStorage(), prefix="h_rl")
 
         async def endpoint(): ...
 
@@ -77,7 +77,7 @@ class Checks:
         self.ctx = IdentityContext(request=request, endpoint_kwargs={}, route_path="/x")
 
     def build(self):
-        return tuple(PolicyCheck.new(self.route, KeySettings(), policy, self.limit, self.ctx) for policy in self.limit.policies)
+        return tuple(PolicyCheck.new(self.route, KeySettings(prefix="h_rl"), policy, self.limit, self.ctx) for policy in self.limit.policies)
 
     def request_id(self):
         self.counter += 1
@@ -339,7 +339,7 @@ class TestUnlockAndFlush:
 class TestThroughAnApp:
     def make_app(self):
         storage, clock = make_storage()
-        limiter = RateLimiter(storage)
+        limiter = RateLimiter(storage, prefix="h_rl")
         app = FastAPI()
         install_default_handlers(app)
 

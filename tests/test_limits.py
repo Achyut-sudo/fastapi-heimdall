@@ -31,7 +31,7 @@ class FakeStorage:
 
 
 def make_limiter(**kwargs):
-    return RateLimiter(FakeStorage(), **kwargs)
+    return RateLimiter(FakeStorage(), **{"prefix": "h_rl", **kwargs})
 
 
 def make_function(name="endpoint"):

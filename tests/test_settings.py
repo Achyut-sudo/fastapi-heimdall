@@ -8,12 +8,12 @@ from fastapi_heimdall.settings import KeySettings, LoggerLike, LogSettings, _NoO
 
 class TestKeySettings:
     def test_defaults(self):
-        settings = KeySettings()
+        settings = KeySettings(prefix="h_rl")
         assert (settings.prefix, settings.long_keys, settings.hash_value) == ("h_rl", False, True)
         assert settings.use_code is True
 
     def test_long_keys_turns_codes_off(self):
-        assert KeySettings(long_keys=True).use_code is False
+        assert KeySettings(long_keys=True, prefix="h_rl").use_code is False
 
     @pytest.mark.parametrize("prefix", ["", "a:b", "a{b", "a}b", "a b", "x" * 65, 5])
     def test_invalid_prefix(self, prefix):
@@ -24,11 +24,11 @@ class TestKeySettings:
     @pytest.mark.parametrize("value", [1, "yes", None])
     def test_flags_must_be_bools(self, field, value):
         with pytest.raises(TypeError, match=f"{field} must be a bool"):
-            KeySettings(**{field: value})
+            KeySettings(**{field: value}, prefix="h_rl")
 
     def test_is_frozen_and_comparable(self):
-        settings = KeySettings()
-        assert settings == KeySettings()
+        settings = KeySettings(prefix="h_rl")
+        assert settings == KeySettings(prefix="h_rl")
         with pytest.raises(AttributeError):
             settings.prefix = "other"
 

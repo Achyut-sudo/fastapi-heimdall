@@ -2,7 +2,6 @@ import logging
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
-from fastapi_heimdall.contants import KeyConstants
 from fastapi_heimdall.contants import LogConstants
 from fastapi_heimdall.utils import check_name
 from fastapi_heimdall.errors import HeimdallTypeError
@@ -20,7 +19,7 @@ __all__ = [
 @dataclass(frozen=True, slots=True)
 class KeySettings :
 
-    prefix : str = KeyConstants.DEFAULT_PREFIX
+    prefix : str
     long_keys : bool = False
     hash_value : bool= True  
 

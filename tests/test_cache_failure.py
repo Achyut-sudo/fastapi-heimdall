@@ -39,7 +39,7 @@ class DownStorage:
 
 
 def serve(storage, *policies, mount=False, budget=None):
-    limiter = RateLimiter(storage)
+    limiter = RateLimiter(storage, prefix="h_rl")
     app = FastAPI()
     host = app
     if mount:

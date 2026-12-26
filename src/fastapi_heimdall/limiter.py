@@ -10,7 +10,6 @@ from starlette.routing import Route
 
 from fastapi_heimdall.budget import Budget
 from fastapi_heimdall.checks import PolicyCheck
-from fastapi_heimdall.contants import KeyConstants
 from fastapi_heimdall.contants import LimitterConstants
 from fastapi_heimdall.enums import CountMode
 from fastapi_heimdall.enums import OnCacheFailure
@@ -83,8 +82,8 @@ class RateLimiter :
     def __init__(
         self,
         storage : Storage,
+        prefix : str ,
         *,
-        prefix : str = KeyConstants.DEFAULT_PREFIX,
         default_budget : Budget | None = None , 
         default_policy : Policy | None = None,
         exempt : Callable[..., bool] | None = None,

@@ -147,19 +147,18 @@ class PolicyKeys :
         if limit.scope is KeyScopes.ENDPOINT : 
             scope = endpoint_route_hash(scope)
 
-        anchor = cover_strings(
-            KeyConstants.JOINER.join(
-                (
-                    identity_name,
-                    value
-                )
+        anchor = KeyConstants.JOINER.join(
+            (
+                identity_name,
+                value
             )
         )
         
         key_base = KeyConstants.JOINER.join(
             (
                 key_settings.prefix,
-                scope,anchor
+                cover_strings(val=scope),
+                anchor
             )
         )
 

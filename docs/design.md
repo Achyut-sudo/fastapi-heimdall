@@ -310,6 +310,13 @@ publishable on its own. An app uses it like any third-party library.
                       real outages only; FAIL_CLOSED -> 503 (a default handler),
                       FAIL_OPEN -> allowed unrecorded; a warning either way.
   Updated for 68    - Decisions 2, 25, 60, 66.
+  Decision 69 (new) - the hash tag is the scope only: <prefix>:{<scope>}:<key part>:
+                      <hash>:<suffix>, so all keys of one request share one Redis
+                      Cluster slot and one script stays all-or-nothing.
+  Updated for 69    - Decisions 8A, 11, 62.
+  Decision 70 (new) - the key prefix is required (RateLimiter(storage, prefix) and KeySettings), so two
+                      services sharing one Redis cannot share counters by accident.
+  Updated for 70    - Decisions 20A, 50, 56A.
 ```
 
 ## CORE CONCEPTS
@@ -556,12 +563,13 @@ DECIDED: Fixed set (A).
 
 Key layout: final format in 8A (hash tags), 9C (hashed identity value) and 19
 (endpoint code).
-    <prefix>:{<endpoint_code>:<identity_type>:<identity_value>}:<window_name> -> HASH
+    <prefix>:{<endpoint_code>}:<identity_type>:<identity_value>:<window_name> -> HASH
+  (layout REVISED by Decision 69: the scope is the hash tag)
     <endpoint_code> = first 12 hex of SHA-256(route URL template), see Decision 19
     e.g. /api/auth/login -> 0601f3f5960a
-    rl:{0601f3f5960a:ip:<hash>}:minute  -> { <uuid>: "", ... }  field TTL 60s
-    rl:{0601f3f5960a:ip:<hash>}:hour    -> { <uuid>: "", ... }  field TTL 3600s
-    rl:{0601f3f5960a:ip:<hash>}:day     -> { <uuid>: "", ... }  field TTL 86400s
+    rl:{0601f3f5960a}:ip:<hash>:minute  -> { <uuid>: "", ... }  field TTL 60s
+    rl:{0601f3f5960a}:ip:<hash>:hour    -> { <uuid>: "", ... }  field TTL 3600s
+    rl:{0601f3f5960a}:ip:<hash>:day     -> { <uuid>: "", ... }  field TTL 86400s
   why {} ? use {} around the important identifier section to resolve the keys to the redis  ndoe in case of redis cluster   
 
 Notes:
@@ -607,8 +615,9 @@ Pros / Cons:
                      - Needs a registry to keep budget names unique
 
 DECIDED: C - per endpoint by default, explicit Budget for sharing.
-  Per endpoint key: rl:{<endpoint_code>:<identity_type>:<hash>}:<window>  (code: Decision 19)
-  Budget key:       rl:{budget[<budget_name>]:<identity_type>:<hash>}:<window>
+  Per endpoint key: rl:{<endpoint_code>}:<identity_type>:<hash>:<window>  (code: Decision 19)
+  Budget key:       rl:{budget[<budget_name>]}:<identity_type>:<hash>:<window>
+  (layout REVISED by Decision 69: the scope is the hash tag)
   REVISED (Decision 49): the budget scope is written budget[<name>], never
   budget:<name> - ":" only separates the key's sections, never parts inside one.
   The brackets cannot occur in an endpoint code (hex) or a budget name (check_name),
@@ -857,13 +866,14 @@ Pros / Cons:
   Hash tags     + Works on single Redis AND Redis Cluster
                 + Zero cost on single Redis ({} are just characters there)
 
-DECIDED: Hash tags from day one. Single Redis vs Cluster stays open.
-  Per endpoint: rl:{<endpoint_code>:<identity_type>:<hash>}:<window>
-  Budget:       rl:{budget[<budget_name>]:<identity_type>:<hash>}:<window>
-  Example (endpoint code of /api/auth/login, Decision 19):
-    rl:{0601f3f5960a:ip:9f86d081884c7d65}:minute
-    rl:{0601f3f5960a:ip:9f86d081884c7d65}:hour
-    rl:{0601f3f5960a:ip:9f86d081884c7d65}:day
+DECIDED: Hash tags from day one. (REVISED by Decision 69: the tag holds the SCOPE
+  only, so every key of one request - all its policies - shares one slot.)
+  Per endpoint: <prefix>:{<endpoint_code>}:<key part>:<hash>:<suffix>
+  Budget:       <prefix>:{budget[<budget_name>]}:<key part>:<hash>:<suffix>
+  Example (endpoint code of /api/auth/login, Decision 19; key part 48B):
+    rl:{0601f3f5960a}:r[ip]:9f86d081884c7d65:minute
+    rl:{0601f3f5960a}:r[ip]:9f86d081884c7d65:hour
+    rl:{0601f3f5960a}:r[ip]:9f86d081884c7d65:day
 ```
 
 ## DECISION 9: How is identity resolved?
@@ -982,7 +992,7 @@ Pros / Cons:
 DECIDED: Hash.
   Hash ONLY the value; identity type stays readable.
   SHA-256, first 16 hex chars (64 bits) - collisions practically impossible.
-  Example: rl:{0601f3f5960a:user:9f86d081884c7d65}:minute
+  Example: rl:{0601f3f5960a}:user:9f86d081884c7d65:minute   (layout: Decision 69)
   (the endpoint part is hashed the same way, 12 hex chars, Decision 19)
 ```
 
@@ -1014,7 +1024,7 @@ Composite identity in general:
     same account. Use for fairness, NOT brute-force protection.
 
 DECIDED: C - Identity objects supporting |; customs fully combinable.
-  Key: rl:{<endpoint_code>:ip|tenant|user:<hash>}:<window>
+  Key: rl:{<endpoint_code>}:ip|tenant|user:<hash>:<window>   (layout: Decision 69)
   Rules:
     - Parts sorted by KIND (request_based, argument_based, model_based, custom), then
       by NAME, when building the key (Decision 40)
@@ -1233,9 +1243,10 @@ Validation at startup (decorator creation):
                                     IP|user == user|IP -> clash; IP vs IP|user -> allowed
   One name = one definition across the limiter is the registry's check (Decision 9).
   Reason: one identity per policy per endpoint keeps every key unique:
-    rl:{<endpoint_code>:<identity>:<hash>}:<window>    rule hashes
-    rl:{<endpoint_code>:<identity>:<hash>}:lockout     lockout key
-    rl:{<endpoint_code>:<identity>:<hash>}:strikes     strikes key
+    rl:{<endpoint_code>}:<identity>:<hash>:<window>    rule hashes
+    rl:{<endpoint_code>}:<identity>:<hash>:lockout     lockout key
+    rl:{<endpoint_code>}:<identity>:<hash>:strikes     strikes key
+  (layout REVISED by Decision 69: the scope is the hash tag)
   -> no policy name needed in any key; key layout of 8A / 10 unchanged.
   Kept by Decision 42: keys stay identity-based; since identities are compared by
   source (40), PolicySet also refuses two identities with the same (kind, name) tuple,
@@ -1280,12 +1291,10 @@ Full script flow (replaces the single-policy flow of Decision 10):
                             of every policy -> ALLOW
   4. After the endpoint  -> refund / reset step (see Decision 13)
 
-Redis Cluster note:
-  Different identities -> different {...} hash tags -> keys may sit on different
-  nodes, and one script cannot touch them all. Single Redis: no issue.
-  If moving to Cluster later: one script call per policy (atomic per policy,
-  not all-or-nothing across policies), or one tag per endpoint + request.
-  Stays open, like 8A.
+Redis Cluster note (DECIDED in Decision 69):
+  The hash tag holds the scope only (the endpoint code or budget[<name>]), which
+  every policy of a request shares; so all keys of one request sit in one slot and
+  ONE script keeps the flow above all-or-nothing in Redis Cluster too.
 ```
 
 ## DECISION 12: When does forgiveness (reset_after) start?
@@ -1955,7 +1964,8 @@ DECIDED: C - tag + discovery, endpoint part = short hash of the URL template.
                         default_policy=<Policy used by @rate_limit()>)
   REVISED by Decision 54: the backend is a Storage object, not a Redis client:
     RateLimiter(storage=RedisStorage(<async Redis client>) | InMemoryStorage(), ...)
-  The limiter's defaults (prefix, default policy) are part of initialisation.
+  The limiter's settings (prefix - required, Decision 70 - and default policy) are part
+  of initialisation.
   default_policy is optional (Decision 27).
   Created at import time, so routers can use @limiter.rate_limit(...) (Decision 21).
   Then, once per app: fastapi_heimdall.bind(app) (Decisions 19, 58A, 64).
@@ -3078,7 +3088,7 @@ DECIDED: C.
 
 39B - Budget
   Budget(name, *policies, count=CountMode.ALL, failure_statuses={401, 403})
-  - name: check_name (it goes into the keys: rl:{budget[<name>]:<identity>:...}, 6)
+  - name: check_name (it goes into the keys: rl:{budget[<name>]}:<identity>:..., 6, 69)
   - policies: a PolicySet (39A); a budget is not a Policy and cannot hold a budget
   - count: a CountMode                           -> TypeError otherwise
   - failure_statuses: a collection (not a str) of int status codes, each 400-499,
@@ -3224,7 +3234,7 @@ Pros / Cons:
                    to another module changes nothing in Redis (counters and lockouts
                    survive the deploy)
                  + lambdas, factory-made functions and bound methods all work
-                 + readable keys and errors (rl:{...:tenant:...}, MissingIdentity: tenant)
+                 + readable keys and errors (rl:{...}:...tenant...:..., MissingIdentity: tenant)
                  - one name to type per custom identity
   Optional (B)   + no name needed for module-level functions
                  - without a name, renaming or moving the function silently starts new
@@ -3290,7 +3300,7 @@ Pros / Cons:
                        numbering. Development uses limiter.flush() deliberately instead.
 
 DECIDED: A.
-  Keys: rl:{<endpoint_code>:<identity names>:<hash>}:<window> (unchanged, 11).
+  Keys: rl:{<endpoint_code>}:<identity names>:<hash>:<window> (unchanged, 11; layout: 69).
   PolicySet refuses a policy whose identity's sorted (kind, name) tuple is already in
   the set: same kinds and names -> same segment and same hash prefix -> the same keys
   whenever the values are equal (values are only known per request, so the tuple
@@ -3326,7 +3336,7 @@ In-place updates of a policy (same identity -> same keys, reinterpreted):
 ## DECISION 43: How does an endpoint join a budget, and must a budget be named?
 
 ```text
-Problem: the budget name is in the key (rl:{budget[<name>]:...}, 6) and must be unique
+Problem: the budget name is in the key (rl:{budget[<name>]}:..., 6, 69) and must be unique
   per limiter (6B). Open: does an endpoint refer to a budget by its object or by its
   name, and could the library assign the name itself?
 ```
@@ -3913,14 +3923,14 @@ Pros / Cons:
 
 DECIDED first: A (the name stays inside the hash, so the hash is self-contained).
 REVISED: D by default, C selectable per limiter.
-  Key:  <prefix>:<scope>:{<code>[<name>]|<code>[<name>]:<hash>}:<suffix>
-        rl:7e93fba0bc7a:{r[header.x-user]|r[ip]:<hash>}:60
+  Key:  <prefix>:{<scope>}:<code>[<name>]|<code>[<name>]:<hash>:<suffix>   (layout: 69)
+        rl:{7e93fba0bc7a}:r[header.x-user]|r[ip]:<hash>:minute
   Readable part: every component as <kind code>[<name>], in key order (40C), joined
     by "|". Kind codes: r request_based, a argument_based, m model_based, c custom
     (kept with IdentityComponentKind; a new kind needs a new, unused code).
   Hash input: only the values, each as <length>[<value>], in the same order, joined
     by "|" (48A); SHA-256, first 16 hex (9C).
-    rl:7e93fba0bc7a:{r[header.x-user]|r[ip]:<hash of "5[alice]|7[1.2.3.4]">}:60
+    rl:{7e93fba0bc7a}:r[header.x-user]|r[ip]:<hash of "5[alice]|7[1.2.3.4]">:minute
   Uniqueness: the readable part separates the policies of one scope (kinds + names;
     PolicySet's key-signature check, 42); the hash separates callers (exact, 48A).
     The hash is only unique together with the readable part - any later change to the
@@ -4042,7 +4052,7 @@ Pros / Cons:
                 + one object for everything the keys need
 
 DECIDED: C - KeySettings, in settings.py (no limiter import):
-  KeySettings(prefix="rl", long_keys=False, hash_value=True)
+  KeySettings(prefix, long_keys=False, hash_value=True)   (prefix required: Decision 70)
     prefix      the key prefix; check_name (no ":", "{", "}" can reach the key)
     long_keys   48B: False -> one-letter kind codes (r[ip]); True -> full kind words
     hash_value  True (default) -> the identity values are hashed (9C, 48A)
@@ -4364,8 +4374,8 @@ Pros / Cons:
 DECIDED: B.
   RateLimiter(
       storage,                          required (Decision 54)
+      prefix,                           required, no default (REVISED by Decision 70)
       *,
-      prefix="rl",                      KeyConstants.DEFAULT_PREFIX
       default_policy=None,              @rate_limit() without policies (6D, 27)
       default_budget=None,              @shared_rate_limit() without a budget (56B)
       exempt=None,                      None or a callable (47)
@@ -4950,9 +4960,8 @@ DECIDED: A.
   - Rule keys end in the window name (:minute, :hour, :day).
   - A Reject policy has no lockout key; after switching a policy from Lockout to
     Reject, an existing lock is no longer honoured.
-  - OPEN: whether the scope stays outside the hash tag braces
-    (<prefix>:<scope>:{<key part>:<hash>}:<suffix>, as built now) or moves inside
-    (8A); it decides how Redis Cluster spreads keys.
+  - The scope IS the hash tag: <prefix>:{<scope>}:<key part>:<hash>:<suffix>
+    (Decision 69; first built as <prefix>:<scope>:{<key part>:<hash>}:<suffix>).
   - Planned after v1: a debugging helper that maps an endpoint code back to its
     template (every template is known at bind).
 ```
@@ -5374,4 +5383,93 @@ DECIDED: A.
       "...; FAIL_OPEN: the request is allowed without rate limiting"
     During a long outage this logs once per request; rate-limiting the log itself is a
     possible later addition.
+```
+
+## DECISION 69: What goes inside the hash tag braces?
+
+```text
+Problem: in Redis Cluster, a Lua script (and MULTI / EXEC) runs on ONE node and every
+  key it touches must hash to the same slot, otherwise the call fails with CROSSSLOT.
+  Redis never splits a script across nodes; allow-cross-slot-keys (Redis 7) only
+  allows several slots on the SAME node, which a rebalance can change. check_and_record
+  is one script for ALL policies of a request (all-or-nothing, Decisions 7, 11), so
+  every key of a request must share one slot. The braces {...} decide the slot.
+  The layout must be fixed before RedisStorage stores anything: changing it later
+  resets every counter and lockout.
+
+Options:
+  A) <prefix>:<scope>:{<key part>:<hash>}:<suffix>      the identity is the tag (as
+                                                        first built)
+  B) <prefix>:{<scope>:<key part>:<hash>}:<suffix>      scope and identity are the tag
+  C) <prefix>:{<scope>}:<key part>:<hash>:<suffix>      the scope is the tag
+  D) no braces                                          single Redis only
+
+Pros / Cons:
+  A  - policies of one request have different identities -> different slots ->
+       CROSSSLOT; Cluster would need one script per policy (no all-or-nothing)
+     - one very active caller puts all their keys, for every endpoint, on one node
+  B  + the best spread: by endpoint AND caller
+     + atomic per policy (its rules, lockout and strikes share the tag)
+     - the same cross-policy problem as A: different identities, different slots
+  C  + every policy of an endpoint or budget shares its scope, so ALL keys of one
+       request share one slot: one script, all-or-nothing, in Cluster too
+     + keys of one endpoint / budget are grouped (easy to scan)
+     - all callers of one endpoint (or budget) sit on one node: a hot spot only for
+       extremely busy endpoints (a node handles roughly 100k simple operations / s)
+  D  - no Cluster without changing the layout later (every counter reset)
+
+  The rule behind it: the tag may only contain what EVERY key of the request has in
+  common. The policies of a request share only the scope; their identities differ by
+  design (a PolicySet refuses duplicate identities), so any identity part in the tag
+  splits them.
+  On a single Redis all four behave the same: the braces are ordinary characters.
+
+DECIDED: C.
+  <prefix>:{<scope>}:<key part>:<hash>:<suffix>
+    scope     endpoint code (12 hex, 62) or budget[<name>] (58)
+    key part  kind codes and names (48B), e.g. r[ip] or r[header.x-user]|r[ip]
+    hash      16 hex of the framed values (48A)
+    suffix    minute / hour / day / lockout / strikes
+  Different endpoints and budgets still spread across nodes; one limit is atomic.
+  keys.py moves the braces from the identity part to the scope.
+```
+
+## DECISION 70: Does the key prefix have a default?
+
+```text
+Problem: RateLimiter(storage) used a default prefix ("h_rl" in the code; Decision 20A
+  first said "rl"). The prefix is the limiter's namespace in the store: every key
+  starts with it.
+  Within one app a shared prefix is safe: endpoint keys carry the endpoint code and an
+  endpoint has one limit, and the only overlap - a budget name - is a bind problem
+  (58C). Across apps or services sharing ONE Redis, it is not: two services that both
+  keep the default and both serve e.g. /login write the SAME keys and silently share
+  counters, lockouts and strikes. Bind sees only its own app, so nothing can detect it.
+  (With InMemoryStorage there is no risk: each process has its own memory.)
+
+Options:
+  A) Keep the default
+  B) Make the prefix required
+  C) Keep the default and document the risk
+
+Pros / Cons:
+  Default (A)    + one argument less for the common one-app case
+                 - the cross-service collision is silent and security-relevant
+  Required (B)   + every limiter gets a namespace chosen on purpose; services sharing
+                   a Redis cannot collide by accident
+                 + no hidden value in the keys; ends the "rl" / "h_rl" question
+                 - one more argument, also for in-memory users who do not need it
+  Docs (C)       - the protection depends on users reading the docs
+
+DECIDED: B.
+  - RateLimiter(storage, prefix, *, ...): prefix is required and, like storage,
+    positional or keyword (RateLimiter(InMemoryStorage(), "auth-api") or
+    prefix="auth-api"); the required arguments come first, every optional setting stays
+    keyword-only. Swapping the two cannot pass silently: a storage object fails the
+    prefix check, a string fails the storage check, both at startup
+  - KeySettings(prefix, ...): required there too, so no default prefix exists anywhere
+  - KeyConstants.DEFAULT_PREFIX is removed
+  - the prefix is still checked by check_name (no ":", "{", "}" can reach a key)
+  - documented: services sharing one store use different prefixes unless they are
+    meant to share counters (58C)
 ```

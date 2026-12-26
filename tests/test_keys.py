@@ -52,13 +52,13 @@ def context(ip="1.2.3.4", user=b"alice", endpoint_kwargs=None):
 
 
 def endpoint_limit(policy):
-    limit = _EndpointLimit(RateLimiter(FakeStorage()), endpoint, PolicySet(policy))
+    limit = _EndpointLimit(RateLimiter(FakeStorage(), prefix="h_rl"), endpoint, PolicySet(policy))
     limit.add_routes(TEMPLATE, APIRoute(TEMPLATE, endpoint, methods=["GET"]))
     return limit
 
 
 def build(policy, key_settings=None, ctx=None, limit=None):
-    return PolicyKeys.new(ROUTE, key_settings or KeySettings(), policy, limit or endpoint_limit(policy), ctx or context())
+    return PolicyKeys.new(ROUTE, key_settings or KeySettings(prefix="h_rl"), policy, limit or endpoint_limit(policy), ctx or context())
 
 
 class TestHashes:
@@ -82,35 +82,36 @@ class TestLayout:
     def test_endpoint_key(self):
         keys = build(Policy(IP, MinuteRule(5)))
         code = endpoint_route_hash(TEMPLATE)
-        assert keys.rules == (f"h_rl:{code}:{{r[ip]:{identity_hash('7[1.2.3.4]')}}}:minute",)
+        assert keys.rules == (f"h_rl:{{{code}}}:r[ip]:{identity_hash('7[1.2.3.4]')}:minute",)
 
     def test_template_braces_never_reach_the_key(self):
         key = build(Policy(IP, MinuteRule(5))).rules[0]
         assert "user_id" not in key
         assert key.count("{") == 1 and key.count("}") == 1
+        assert key.startswith(f"h_rl:{{{endpoint_route_hash(TEMPLATE)}}}:")
 
     def test_template_is_hashed_with_long_keys_too(self):
-        key = build(Policy(IP, MinuteRule(5)), KeySettings(long_keys=True)).rules[0]
-        assert key.startswith(f"h_rl:{endpoint_route_hash(TEMPLATE)}:{{request_based[ip]:")
+        key = build(Policy(IP, MinuteRule(5)), KeySettings(long_keys=True, prefix="h_rl")).rules[0]
+        assert key.startswith(f"h_rl:{{{endpoint_route_hash(TEMPLATE)}}}:request_based[ip]:")
 
     def test_budget_scope_is_readable(self):
         policy = Policy(IP, MinuteRule(5))
-        limit = _SharedLimit(RateLimiter(FakeStorage()), endpoint, Budget("auth", policy))
-        assert build(policy, limit=limit).rules[0].startswith("h_rl:budget[auth]:{r[ip]:")
+        limit = _SharedLimit(RateLimiter(FakeStorage(), prefix="h_rl"), endpoint, Budget("auth", policy))
+        assert build(policy, limit=limit).rules[0].startswith("h_rl:{budget[auth]}:r[ip]:")
 
     def test_prefix_comes_from_the_settings(self):
         assert build(Policy(IP, MinuteRule(5)), KeySettings(prefix="app")).rules[0].startswith("app:")
 
     def test_composite_identity(self):
         key = build(Policy(IP | USER, MinuteRule(5))).rules[0]
-        assert "{r[header.x-user]|r[ip]:" in key
+        assert ":r[header.x-user]|r[ip]:" in key
 
     def test_same_display_name_different_kind_gives_different_keys(self):
         by_request = build(Policy(IP, MinuteRule(5))).rules[0]
         by_argument = build(
             Policy(IP.from_argument("ip"), MinuteRule(5)), ctx=context(endpoint_kwargs={"ip": "1.2.3.4"})
         ).rules[0]
-        assert "{r[ip]:" in by_request and "{a[ip]:" in by_argument
+        assert ":r[ip]:" in by_request and ":a[ip]:" in by_argument
         assert by_request != by_argument
 
     def test_different_callers_get_different_keys(self):
@@ -141,7 +142,18 @@ class TestParts:
     def test_all_keys_share_one_hash_tag(self):
         keys = build(Policy(IP, MinuteRule(5), HourRule(20), on_limit_exceeded=ESCALATING))
         tags = {re.search(r"\{[^}]*\}", key).group() for key in keys.keys.values()}
+        assert tags == {f"{{{endpoint_route_hash(TEMPLATE)}}}"}
+
+    def test_all_policies_of_one_request_share_the_hash_tag(self):
+        first = build(Policy(IP, MinuteRule(5)))
+        second = build(Policy(IP | USER, MinuteRule(3), on_limit_exceeded=ESCALATING))
+        tags = {re.search(r"\{[^}]*\}", key).group() for keys in (first, second) for key in keys.keys.values()}
         assert len(tags) == 1
+
+    def test_budget_hash_tag_is_the_budget(self):
+        policy = Policy(IP, MinuteRule(5))
+        limit = _SharedLimit(RateLimiter(FakeStorage(), prefix="h_rl"), endpoint, Budget("auth", policy))
+        assert re.search(r"\{[^}]*\}", build(policy, limit=limit).rules[0]).group() == "{budget[auth]}"
 
     def test_keys_are_read_only(self):
         keys = build(Policy(IP, MinuteRule(5)))
@@ -152,12 +164,12 @@ class TestParts:
 class TestArguments:
     def test_raw_values_are_refused_for_now(self):
         with pytest.raises(ValueError, match="hash_value=False .* is not supported yet"):
-            build(Policy(IP, MinuteRule(5)), KeySettings(hash_value=False))
+            build(Policy(IP, MinuteRule(5)), KeySettings(hash_value=False, prefix="h_rl"))
 
     def test_route_must_be_served_by_the_endpoint(self):
         policy = Policy(IP, MinuteRule(5))
         with pytest.raises(ValueError, match="is not served at"):
-            PolicyKeys.new(_Route("/other", "GET"), KeySettings(), policy, endpoint_limit(policy), context())
+            PolicyKeys.new(_Route("/other", "GET"), KeySettings(prefix="h_rl"), policy, endpoint_limit(policy), context())
 
     @pytest.mark.parametrize(
         ("argument", "message"),
@@ -173,7 +185,7 @@ class TestArguments:
         policy = Policy(IP, MinuteRule(5))
         arguments = {
             "route": ROUTE,
-            "key_settings": KeySettings(),
+            "key_settings": KeySettings(prefix="h_rl"),
             "policy": policy,
             "limit": endpoint_limit(policy),
             "ctx": context(),

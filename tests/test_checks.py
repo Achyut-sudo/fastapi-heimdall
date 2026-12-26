@@ -79,7 +79,7 @@ ROUTE = _Route("/login", "POST")
 
 
 def endpoint_limit(policy):
-    limit = _EndpointLimit(RateLimiter(FakeStorage()), endpoint, PolicySet(policy))
+    limit = _EndpointLimit(RateLimiter(FakeStorage(), prefix="h_rl"), endpoint, PolicySet(policy))
     limit.add_routes("/login", APIRoute("/login", endpoint, methods=["POST"]))
     return limit
 
@@ -244,36 +244,36 @@ class TestPolicyCheck:
 class TestPolicyCheckNew:
     def test_reject(self):
         policy = Policy(IP, DayRule(100), MinuteRule(5))
-        check = PolicyCheck.new(ROUTE, KeySettings(), policy, endpoint_limit(policy), context())
+        check = PolicyCheck.new(ROUTE, KeySettings(prefix="h_rl"), policy, endpoint_limit(policy), context())
         assert [(type(rule), rule.limit) for rule in check.rules] == [(MinuteRuleCheck, 5), (DayRuleCheck, 100)]
         assert check.action == RejectActionCheck()
         assert [key.rsplit(":", 1)[1] for key in check.script_keys] == ["minute", "day"]
 
     def test_lockout(self):
         policy = Policy(IP, MinuteRule(5), on_limit_exceeded=Lockout(900, report_retry_after=False))
-        check = PolicyCheck.new(ROUTE, KeySettings(), policy, endpoint_limit(policy), context())
+        check = PolicyCheck.new(ROUTE, KeySettings(prefix="h_rl"), policy, endpoint_limit(policy), context())
         assert check.action == LockoutActionCheck((900,), report_retry_after=False)
         assert check.lockout_key.endswith(":lockout")
 
     def test_random_lockout_draws_one_duration(self):
         policy = Policy(IP, HourRule(20), on_limit_exceeded=RandomLockout(60, 120))
-        check = PolicyCheck.new(ROUTE, KeySettings(), policy, endpoint_limit(policy), context())
+        check = PolicyCheck.new(ROUTE, KeySettings(prefix="h_rl"), policy, endpoint_limit(policy), context())
         assert type(check.action) is LockoutActionCheck
         assert len(check.action.durations) == 1
         assert 60 <= check.action.durations[0] <= 120
 
     def test_escalate(self):
         policy = Policy(IP | USER, MinuteRule(5), HourRule(20), on_limit_exceeded=ESCALATING, reset_on_success=True)
-        check = PolicyCheck.new(ROUTE, KeySettings(), policy, endpoint_limit(policy), context())
+        check = PolicyCheck.new(ROUTE, KeySettings(prefix="h_rl"), policy, endpoint_limit(policy), context())
         assert check.action == EscalateActionCheck((60, 120, 240, 480), 3600)
         assert check.reset_on_success is True
         assert [key.rsplit(":", 1)[1] for key in check.script_keys] == ["minute", "hour", "lockout", "strikes"]
 
     def test_budget_scope(self):
         policy = Policy(IP, MinuteRule(5))
-        limit = _SharedLimit(RateLimiter(FakeStorage()), endpoint, Budget("auth", policy))
-        check = PolicyCheck.new(ROUTE, KeySettings(), policy, limit, context())
-        assert check.rule_keys[0].startswith("h_rl:budget[auth]:{")
+        limit = _SharedLimit(RateLimiter(FakeStorage(), prefix="h_rl"), endpoint, Budget("auth", policy))
+        check = PolicyCheck.new(ROUTE, KeySettings(prefix="h_rl"), policy, limit, context())
+        assert check.rule_keys[0].startswith("h_rl:{budget[auth]}:")
 
     def test_unsupported_action(self):
         with pytest.raises(TypeError, match="unsupported action object"):

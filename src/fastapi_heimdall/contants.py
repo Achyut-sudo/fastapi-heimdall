@@ -83,7 +83,6 @@ class PolicyConstants :
 
 class KeyConstants :
 
-    DEFAULT_PREFIX = "h_rl"
     JOINER = ":"
     ENDPOINT_CODE_LENGTH = 12
     IDENTITY_HASH_LENGTH = 16
