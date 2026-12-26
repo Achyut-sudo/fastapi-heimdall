@@ -5516,6 +5516,9 @@ DECIDED:
   flush(prefix): SCAN MATCH "<prefix>:*" + UNLINK in batches (20D) - for development
     and tests: not atomic, and on a Cluster client per node.
   scripts: registered with register_script (EVALSHA, reload on NOSCRIPT - 20C)
+  script files: src/fastapi_heimdall/lua/check_and_record.lua and settle.lua, shipped
+    in the wheel and read ONCE at import with importlib.resources - no cost per
+    request (Redis still receives each script once, then only its hash)
   errors (68): redis ConnectionError / TimeoutError -> StorageUnavailableError
     ("<error type> talking to RedisStorage(host=..., port=..., db=...)"), raised from
     the original; any other error stays itself (a script error is a bug)
