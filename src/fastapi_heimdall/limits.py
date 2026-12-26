@@ -8,6 +8,7 @@ from starlette.routing import Route
 from fastapi_heimdall.budget import Budget
 from fastapi_heimdall.enums import CountMode
 from fastapi_heimdall.enums import KeyScopes
+from fastapi_heimdall.enums import OnCacheFailure
 from fastapi_heimdall.errors import HeimdallRuntimeError
 from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.errors import HeimdallValueError
@@ -213,6 +214,11 @@ class _Limit(ABC) :
     def failure_statuses(self) -> frozenset[int] :
         ...
 
+    @property
+    @abstractmethod
+    def on_cache_failure(self) ->OnCacheFailure :
+        ... 
+
     @_freeze_gaurd("cannot tag the endpoint: limit has been frozen after bind")
     def _inject(self) :
 
@@ -283,6 +289,10 @@ class _EndpointLimit(_Limit) :
     def __repr__(self) -> str :
         return f"_EndpointLimit({self._qualname}, {self._policies!r})"
 
+    @property
+    def on_cache_failure(self) ->OnCacheFailure :
+        return self._policies.on_cache_failure
+
 
 class _SharedLimit(_Limit) :
 
@@ -316,6 +326,10 @@ class _SharedLimit(_Limit) :
     @property
     def failure_statuses(self) -> frozenset[int] :
         return self._budget.failure_statuses
+
+    @property
+    def on_cache_failure(self) ->OnCacheFailure :
+        return self._budget.on_cache_failure
 
     def __repr__(self) -> str :
         return f"_SharedLimit({self._qualname}, budget={self._budget.name!r})"

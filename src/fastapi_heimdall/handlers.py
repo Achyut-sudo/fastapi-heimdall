@@ -4,9 +4,10 @@ from fastapi.responses import JSONResponse
 
 from fastapi_heimdall.contants import MissingIdentityErrorConstants
 from fastapi_heimdall.contants import RateLimitedErrorConstants
+from fastapi_heimdall.contants import StorageUnavailableErrorConstants
 from fastapi_heimdall.errors import MissingIdentity
 from fastapi_heimdall.errors import RateLimitedError
-
+from fastapi_heimdall.errors import StorageUnavailableError
 
 async def rate_limited_handler(request : Request, exc : RateLimitedError) -> JSONResponse :
 
@@ -27,10 +28,23 @@ async def missing_identity_handler(request : Request, exc : MissingIdentity) -> 
         status_code=MissingIdentityErrorConstants.STATUS_CODE,
     )
 
+async def storage_unavailable_error_handler(request : Request, exc : StorageUnavailableError) -> JSONResponse :
+
+    return JSONResponse(
+        content={
+            StorageUnavailableErrorConstants.ERROR_KEY : StorageUnavailableErrorConstants.ERROR,
+            StorageUnavailableErrorConstants.ERROR_DESCRIPTION_KEY : StorageUnavailableErrorConstants.ERROR_DESCRIPTION,
+        },
+        status_code=StorageUnavailableErrorConstants.STATUS_CODE,
+    )
+
+
+
 
 _DEFAULT_HANDLERS = (
     (RateLimitedError, rate_limited_handler),
     (MissingIdentity, missing_identity_handler),
+    (StorageUnavailableError,storage_unavailable_error_handler)
 )
 
 

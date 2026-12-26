@@ -124,6 +124,18 @@ class RateLimitedErrorConstants :
     ERROR_DESCRIPTION = "Too many attempts. Please try again later."
 
 
+class StorageUnavailableErrorConstants :
+
+    STATUS_CODE = 503
+
+    ERROR_KEY = "error"
+    ERROR_DESCRIPTION_KEY = "error_description"
+
+    ERROR = "service_unavailable"
+    ERROR_DESCRIPTION = "The service is temporarily unavailable. Please try again later."
+    MESSAGE = "the rate-limit storage is unavailable"
+
+
 class MissingIdentityErrorConstants :
 
     STATUS_CODE = 401

@@ -20,9 +20,8 @@ from fastapi_heimdall.contants import LimitContants
 from fastapi_heimdall.errors import HeimdallRuntimeError
 from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.errors import HeimdallValueError
-from fastapi_heimdall.errors import MissingIdentity
-from fastapi_heimdall.errors import RateLimitedError
 from fastapi_heimdall.errors import UnboundEndpointError
+from fastapi_heimdall.handlers import _DEFAULT_HANDLERS
 from fastapi_heimdall.handlers import install_default_handlers
 from fastapi_heimdall.limiter import RateLimiter
 from fastapi_heimdall.limits import _Limit
@@ -33,7 +32,9 @@ __all__ = [
     "bind",
 ]
 
-
+_LIBRARY_ERRORS =  tuple(
+    error for error,_ in _DEFAULT_HANDLERS
+)
 
 class _AppStates :
 
@@ -253,9 +254,6 @@ def _check_budget_conflicts(limiters : tuple[RateLimiter, ...], report : _BindRe
             f"different prefixes or the budgets different names; if they are meant to be shared, "
             f"pass the same Budget object to both"
         )
-
-_LIBRARY_ERRORS = (RateLimitedError, MissingIdentity)
-
 
 def _mounted_apps(app : Starlette) -> tuple[tuple[str, Starlette], ...] :
     mounted = []

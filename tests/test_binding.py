@@ -580,6 +580,7 @@ class TestMountedHandlers:
             _execute_bind(app, strict=True)
         assert "no exception handler for RateLimitedError" in str(info.value)
         assert "no exception handler for MissingIdentity" in str(info.value)
+        assert "no exception handler for StorageUnavailableError" in str(info.value)
 
     def test_root_without_handlers_warns_when_not_strict(self):
         limiter, app = make_limiter(), FastAPI()
@@ -591,7 +592,7 @@ class TestMountedHandlers:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             _execute_bind(app, strict=False)
-        assert sum("no exception handler" in str(item.message) for item in caught) == 2
+        assert sum("no exception handler" in str(item.message) for item in caught) == 3
         assert limiter.bound
 
     def test_app_without_rate_limits_needs_no_handlers(self):

@@ -306,6 +306,10 @@ publishable on its own. An app uses it like any third-party library.
                       on a plain Starlette Route is refused at bind, always as an
                       error; untagged Starlette routes stay allowed.
   Updated for 67    - Decisions 58A, 64B.
+  Decision 68 (new) - storage failures: storages raise StorageUnavailableError for
+                      real outages only; FAIL_CLOSED -> 503 (a default handler),
+                      FAIL_OPEN -> allowed unrecorded; a warning either way.
+  Updated for 68    - Decisions 2, 25, 60, 66.
 ```
 
 ## CORE CONCEPTS
@@ -376,6 +380,8 @@ Pros / Cons:
 
 DECIDED: Configurable per policy via on_cache_failure.
   Several policies on one endpoint: FAIL_CLOSED wins (see Decision 11).
+  How a failure is recognised and answered (FAIL_CLOSED -> 503, FAIL_OPEN -> allowed
+  unrecorded, a warning either way): Decision 68.
 ```
 
 ## DECISION 3: How does an endpoint get its policy?
@@ -2291,6 +2297,7 @@ DECIDED: B - library exceptions + default handlers.
     RateLimitedError     -> 429, 20B body, Retry-After header + retry_after field when
                        retry_after is not None
     MissingIdentity -> 401, same body shape (error / error_description)
+    StorageUnavailableError -> 503, same body shape (Decision 68)
   A rejected request wrote nothing, so the outcome middleware's record stays empty
   (Decision 24).
 ```
@@ -4857,6 +4864,10 @@ DECIDED: B. (REVISED by Decision 61: the check classes live in checks.py, keys a
     unlock(keys) -> None       delete lockout (and strikes) keys (45, after v1)
     flush(prefix) -> None      delete everything under the prefix (dev / tests)
     check_storage / is_storage require these four methods.
+    A storage that cannot reach its backend (connection refused, timeout) raises
+    StorageUnavailableError, wrapping the original error with "from"; nothing else
+    counts as an outage, and a storage without a backend (InMemoryStorage) never
+    raises it (Decision 68).
 
   The limiter builds one PolicyCheck per policy with PolicyCheck.new (61); the Policy
   object never reaches the storage. The storage uses its OWN clock (Redis TIME, or
@@ -5234,7 +5245,8 @@ Pros / Cons:
 DECIDED: C. During binding:
   - every mounted app (FastAPI / Starlette, any depth, also inside included routers)
     is collected; a mounted plain Router is skipped (it has no handlers of its own)
-  - for RateLimitedError and MissingIdentity, the main app's handler (the default from
+  - for every library error with a default handler (RateLimitedError, MissingIdentity,
+    StorageUnavailableError - one list, from handlers.py), the main app's handler (the default from
     25, or the app's own) is added to every mounted app that has none; a mounted app's
     own handler is kept
   - this happens AFTER the strict check: a failed strict binding changes nothing
@@ -5292,4 +5304,74 @@ DECIDED: A, for v1.
   - to be documented for users: rate limits work on FastAPI routes - @app.get /
     @router.post, add_api_route, api_route, included routers, mounted FastAPI apps
   - revisit after v1 if needed, with request-based identities only
+```
+
+## DECISION 68: How is a storage failure recognised and answered?
+
+```text
+Problem: on_cache_failure existed on every policy and PolicySet combined it (FAIL_CLOSED
+  wins, 11), but the limiter never used it: an exception from check_and_record was a
+  500 whatever the setting. Two questions were open: which errors count as "the
+  storage failed", and what a fail-closed rejection looks like (Decision 2 only says
+  "block all requests").
+```
+
+### 68A: Which errors count as a storage failure
+
+```text
+Options:
+  A) Any exception raised by the storage call
+  B) One specific class, raised by storages for real outages only
+
+Pros / Cons:
+  Any (A)       + nothing required from storage authors
+                - a BUG in a storage (TypeError, KeyError, a wrong script) is treated
+                  as an outage: with FAIL_OPEN every request is silently allowed and
+                  protection disappears unnoticed
+  Specific (B)  + only real outages trigger on_cache_failure; a bug stays a visible 500
+                + a custom storage that forgets the contract fails BLOCKED (a 500),
+                  never as a silent bypass
+                - one more rule in the storage contract (60)
+
+DECIDED: B - StorageUnavailableError(reason=None), a HeimdallRuntimeError.
+  - raised by storages with a real backend (RedisStorage: connection errors,
+    timeouts), wrapping the original error with "from"
+  - never raised by InMemoryStorage: it has no backend, so any exception inside it is
+    a bug (a version that wrapped every exception was reverted for exactly this reason)
+  - message (logs): "the rate-limit storage is unavailable" + ": <reason>"; the
+    storage keeps secrets out of reason (as for its repr, 58B)
+  - the limiter catches ONLY this class around check_and_record; the after-phase
+    (settle) stays best effort (13D)
+```
+
+### 68B: What the response is
+
+```text
+Options:
+  A) 503 Service Unavailable, from StorageUnavailableError itself
+  B) 429 Too Many Requests, reusing RateLimitedError
+
+Pros / Cons:
+  503 (A)  + correct meaning: the limiter could not check - a server problem, not the
+             client sending too much; monitoring counts it as a server error
+  429 (B)  - tells the client it sent too much; clients back off for the wrong reason
+
+DECIDED: A.
+  - FAIL_CLOSED: the limiter re-raises StorageUnavailableError; its default handler
+    answers 503 with {"error": "service_unavailable", "error_description": "The service
+    is temporarily unavailable. Please try again later."}; the reason never reaches
+    the response
+  - the handler is one of the default handlers (25): installed by bind on the main app
+    and copied into mounted apps (66)
+  - FAIL_OPEN: the request goes through WITHOUT rate limiting and is not recorded; the
+    outcome record stays unfilled, so there is no after-phase
+  - the limit's setting: limit.on_cache_failure (an endpoint's PolicySet, a budget's
+    policies), FAIL_CLOSED winning (11); FAIL_CLOSED is the default (20A)
+  - a warning per affected request, through the limiter's logger, without identity
+    values (51):
+      "endpoint '...': the rate-limit storage is unavailable: <reason>; FAIL_CLOSED:
+       the request is rejected with 503"
+      "...; FAIL_OPEN: the request is allowed without rate limiting"
+    During a long outage this logs once per request; rate-limiting the log itself is a
+    possible later addition.
 ```

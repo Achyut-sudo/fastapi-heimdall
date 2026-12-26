@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING
 
 from fastapi_heimdall.contants import PolicyConstants
 from fastapi_heimdall.contants import RateLimitedErrorConstants
+from fastapi_heimdall.contants import StorageUnavailableErrorConstants
 
 __all__ = [
     "ExemptResolverError",
@@ -29,6 +30,7 @@ __all__ = [
     "PolicyCountError",
     "RuleCountError",
     "SharedIdentityResetError",
+    "StorageUnavailableError",
     "UnboundEndpointError",
 ]
 
@@ -272,3 +274,29 @@ class RateLimitedError(HeimdallError) :
         if self._retry_after is not None :
             details |= {RateLimitedErrorConstants.RETRY_AFTER_KEY : self._retry_after}
         return details
+
+
+class StorageUnavailableError(HeimdallRuntimeError) :
+
+    def __init__(self, reason : str | None = None) -> None :
+        if reason is not None and type(reason) is not str :
+            raise HeimdallTypeError(f"reason must be a str or None, got {type(reason).__name__}")
+        message = StorageUnavailableErrorConstants.MESSAGE
+        super().__init__(message if not reason else f"{message}: {reason}")
+        self._reason = reason
+        self._status_code = StorageUnavailableErrorConstants.STATUS_CODE
+
+    @property
+    def reason(self) -> str | None :
+        return self._reason
+
+    @property
+    def status_code(self) -> int :
+        return self._status_code
+
+    @property
+    def details(self) -> dict[str, str] :
+        return {
+            StorageUnavailableErrorConstants.ERROR_KEY : StorageUnavailableErrorConstants.ERROR,
+            StorageUnavailableErrorConstants.ERROR_DESCRIPTION_KEY : StorageUnavailableErrorConstants.ERROR_DESCRIPTION,
+        }

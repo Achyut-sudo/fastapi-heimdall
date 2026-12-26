@@ -1,6 +1,7 @@
 from collections.abc import Iterable
 
 from fastapi_heimdall.enums import CountMode
+from fastapi_heimdall.enums import OnCacheFailure
 from fastapi_heimdall.policy import Policy
 from fastapi_heimdall.policy_set import PolicySet
 from fastapi_heimdall.statuses import validate_failure_statuses
@@ -48,6 +49,10 @@ class Budget :
     @property
     def failure_statuses(self) -> frozenset[int] :
         return self.__failure_statuses
+
+    @property
+    def on_cache_failure(self) -> OnCacheFailure :
+        return self.__policies.on_cache_failure
 
     def __repr__(self) -> str :
         return f"Budget({self.__name!r}, {', '.join(policy.name for policy in self.__policies)})"

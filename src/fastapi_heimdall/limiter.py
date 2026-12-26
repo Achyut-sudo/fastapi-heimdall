@@ -13,12 +13,14 @@ from fastapi_heimdall.checks import PolicyCheck
 from fastapi_heimdall.contants import KeyConstants
 from fastapi_heimdall.contants import LimitterConstants
 from fastapi_heimdall.enums import CountMode
+from fastapi_heimdall.enums import OnCacheFailure
 from fastapi_heimdall.errors import DuplicateBudgetNameError
 from fastapi_heimdall.errors import ExemptResolverError
 from fastapi_heimdall.errors import HeimdallRuntimeError
 from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.errors import HeimdallValueError
 from fastapi_heimdall.errors import RateLimitedError
+from fastapi_heimdall.errors import StorageUnavailableError
 from fastapi_heimdall.errors import UnknownBudgetError
 from fastapi_heimdall.limits import EndpointExempt
 from fastapi_heimdall.limits import _EndpointLimit
@@ -290,7 +292,19 @@ class RateLimiter :
             return None 
 
         checks = self.__build_checks(limit, route, ctx)
-        result = await self._storage.check_and_record(checks, record.request_id)
+        try :
+            result = await self._storage.check_and_record(checks, record.request_id)
+        except StorageUnavailableError as sexc :
+            fail_closed = limit.on_cache_failure is OnCacheFailure.FAIL_CLOSED
+            self._log_settings.logger.warning(
+                f"{limit.owner}: {sexc}; "
+                + ("FAIL_CLOSED: the request is rejected with 503" if fail_closed
+                   else "FAIL_OPEN: the request is allowed without rate limiting")
+            )
+            if fail_closed :
+                raise
+            return None
+
         if not result.allowed :
             raise RateLimitedError(result.retry_after)
 

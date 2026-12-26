@@ -81,3 +81,43 @@ class TestRateLimitedError:
     def test_retry_after_must_be_positive(self, retry_after):
         with pytest.raises(HeimdallValueError, match="must be a positive number of seconds"):
             RateLimitedError(retry_after)
+
+
+class TestStorageUnavailableError:
+    def test_message_reason_and_response(self):
+        from fastapi_heimdall.errors import HeimdallError, StorageUnavailableError
+
+        error = StorageUnavailableError("could not connect to cache.internal:6379")
+        assert str(error) == "the rate-limit storage is unavailable: could not connect to cache.internal:6379"
+        assert error.reason == "could not connect to cache.internal:6379"
+        assert error.status_code == 503
+        assert error.details == {
+            "error": "service_unavailable",
+            "error_description": "The service is temporarily unavailable. Please try again later.",
+        }
+        assert isinstance(error, HeimdallError) and isinstance(error, RuntimeError)
+
+    def test_without_a_reason(self):
+        from fastapi_heimdall.errors import StorageUnavailableError
+
+        error = StorageUnavailableError()
+        assert str(error) == "the rate-limit storage is unavailable"
+        assert error.reason is None
+
+    def test_the_reason_never_reaches_the_response(self):
+        from fastapi_heimdall.errors import StorageUnavailableError
+
+        assert "cache.internal" not in str(StorageUnavailableError("cache.internal").details)
+
+    def test_details_are_fresh_per_access(self):
+        from fastapi_heimdall.errors import StorageUnavailableError
+
+        error = StorageUnavailableError()
+        error.details["extra"] = 1
+        assert "extra" not in error.details
+
+    def test_reason_must_be_a_str(self):
+        from fastapi_heimdall.errors import StorageUnavailableError
+
+        with pytest.raises(TypeError, match="reason must be a str or None"):
+            StorageUnavailableError(5)

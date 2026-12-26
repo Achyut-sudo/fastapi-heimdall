@@ -128,3 +128,25 @@ class TestInstall:
 
     def test_other_routes_are_unaffected(self, client):
         assert client.get("/ok").json() == {"ok": True}
+
+
+class TestStorageUnavailableResponse:
+    def test_503_with_the_generic_body(self):
+        from fastapi_heimdall.errors import StorageUnavailableError
+        from fastapi_heimdall.handlers import storage_unavailable_error_handler
+
+        app = FastAPI()
+
+        @app.get("/down")
+        async def down():
+            raise StorageUnavailableError("could not connect to cache.internal:6379")
+
+        install_default_handlers(app)
+        assert app.exception_handlers[StorageUnavailableError] is storage_unavailable_error_handler
+        response = TestClient(app).get("/down")
+        assert response.status_code == 503
+        assert response.json() == {
+            "error": "service_unavailable",
+            "error_description": "The service is temporarily unavailable. Please try again later.",
+        }
+        assert "cache.internal" not in response.text
