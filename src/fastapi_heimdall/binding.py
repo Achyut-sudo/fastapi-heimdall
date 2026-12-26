@@ -7,7 +7,7 @@ import inspect
 import warnings
 from weakref import WeakSet
 
-
+from fastapi.routing import APIRoute
 from starlette.applications import Starlette
 from starlette.routing import Mount
 from starlette.routing import Route
@@ -20,7 +20,10 @@ from fastapi_heimdall.contants import LimitContants
 from fastapi_heimdall.errors import HeimdallRuntimeError
 from fastapi_heimdall.errors import HeimdallTypeError
 from fastapi_heimdall.errors import HeimdallValueError
+from fastapi_heimdall.errors import MissingIdentity
+from fastapi_heimdall.errors import RateLimitedError
 from fastapi_heimdall.errors import UnboundEndpointError
+from fastapi_heimdall.handlers import install_default_handlers
 from fastapi_heimdall.limiter import RateLimiter
 from fastapi_heimdall.limits import _Limit
 from fastapi_heimdall.outcome import _OutcomeMiddleware
@@ -117,8 +120,11 @@ def _execute_bind(app : Starlette, strict : bool = True) -> None :
     _check_unbound(limiters, found, report)
     _check_shadowed_routes(found, report)
     _check_budget_conflicts(limiters, report)
+    mounted_apps = _mounted_apps(app)
+    _check_handlers(app, found, mounted_apps, report)
     report.finish()
 
+    _install_mounted_handlers(app, mounted_apps)
     _freeze(limiters)
     _log_disabled(limiters, found)
 
@@ -158,6 +164,12 @@ def _collect_decorated_endpoints(app: Starlette) ->Iterator[_FoundEndpoint] :
             limit = getattr(route.endpoint, LimitContants.ENDPOINT_METHOD_TAG_NAME, None)
             if limit is None :
                 continue
+
+            if not isinstance(route,APIRoute) :
+                raise HeimdallTypeError(
+                    f"{limit.owner}: is served by a plain Starlette route at {route_path!r}; rate limits support "
+                    f"FastAPI routes only (@app.get, APIRouter, add_api_route), not starlette.routing.Route"
+                )
             yield _FoundEndpoint(limit, route_path, route)
 
 
@@ -242,6 +254,51 @@ def _check_budget_conflicts(limiters : tuple[RateLimiter, ...], report : _BindRe
             f"pass the same Budget object to both"
         )
 
+_LIBRARY_ERRORS = (RateLimitedError, MissingIdentity)
+
+
+def _mounted_apps(app : Starlette) -> tuple[tuple[str, Starlette], ...] :
+    mounted = []
+    q = deque(_flatten(app, ""))
+    while len(q) != 0 :
+        route, path = q.popleft()
+        if isinstance(route, Mount) :
+            if isinstance(route.app, Starlette) :
+                mounted.append((path, route.app))
+            q.extend(_flatten(route, path))
+    return tuple(mounted)
+
+
+def _check_handlers(
+    app : Starlette,
+    found : tuple[_FoundEndpoint, ...],
+    mounted_apps : tuple[tuple[str, Starlette], ...],
+    report : _BindReport,
+) -> None :
+    if not found :
+        return
+    for error in _LIBRARY_ERRORS :
+        if error not in app.exception_handlers :
+            report.add(
+                f"the app has no exception handler for {error.__name__}, so it would answer 500; call "
+                f"fastapi_heimdall.handlers.install_default_handlers(app) or add your own handler"
+            )
+    for path, mounted in mounted_apps :
+        if mounted.middleware_stack is not None :
+            report.add(
+                f"the app mounted at {path!r} already started before binding, so the rate-limit "
+                f"handlers cannot be added to it"
+            )
+
+
+def _install_mounted_handlers(app : Starlette, mounted_apps : tuple[tuple[str, Starlette], ...]) -> None :
+    for _, mounted in mounted_apps :
+        for error in _LIBRARY_ERRORS :
+            handler = app.exception_handlers.get(error)
+            if handler is not None and error not in mounted.exception_handlers :
+                mounted.add_exception_handler(error, handler)
+
+
 
 def _freeze(limiters : tuple[RateLimiter, ...]) -> None :
     for limiter in limiters :
@@ -312,6 +369,8 @@ def bind(app: Starlette, strict : bool = True) -> None:
                 _execute_bind(app,strict)
             await self._app(scope, receive, send)
 
+    install_default_handlers(app)
+    
     app.add_middleware(
         middleware_class = _LazyBindMiddleWare,
         owner=app 

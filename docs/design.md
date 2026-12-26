@@ -297,6 +297,15 @@ publishable on its own. An app uses it like any third-party library.
                       checks return one PolicyCheckResult per policy, and retry_after
                       is computed from them; PolicyCheck carries the policy name.
   Updated for 65    - Decisions 54, 60, 61.
+  Decision 66 (new) - binding copies the main app's RateLimitedError / MissingIdentity
+                      handlers into every mounted app that has none, after the strict
+                      check; a main app without them, or a mounted app that already
+                      started, is a bind problem.
+  Updated for 66    - Decision 25 (bind installs the defaults at the call line).
+  Decision 67 (new) - rate limits on FastAPI routes only (v1): a rate-limited endpoint
+                      on a plain Starlette Route is refused at bind, always as an
+                      error; untagged Starlette routes stay allowed.
+  Updated for 67    - Decisions 58A, 64B.
 ```
 
 ## CORE CONCEPTS
@@ -2274,6 +2283,10 @@ DECIDED: B - library exceptions + default handlers.
   bind(app): for each of the two classes, installs the default handler ONLY if the
   app has no handler registered for that exact class. Order does not matter: an app
   handler registered after bind replaces the default (handlers are kept per class).
+  fastapi_heimdall.bind(app) does this at the moment it is CALLED, before the app
+  starts (64), through install_default_handlers(app), which stays public for apps that
+  want the defaults explicitly. Mounted apps get the main app's handlers during binding
+  (Decision 66).
   Default handlers:
     RateLimitedError     -> 429, 20B body, Retry-After header + retry_after field when
                        retry_after is not None
@@ -4526,7 +4539,7 @@ DECIDED: B.
     routes are part of the same bind, with the mount path as the template prefix
     (/admin/users) - a mounted sub-app belongs to the same app for the limiter.
     It also walks into included routers on every FastAPI version, and in Starlette's
-    matching order (64).
+    matching order (64). Rate limits apply to FastAPI routes only (Decision 67).
 ```
 
 ### 58B: Can the library tell whether two storages are the same store?
@@ -5036,7 +5049,8 @@ DECIDED: one walk for both:
     (depth-first): the walk follows Starlette's matching order, so "only the first one
     ever receives requests" (shadowed routes) names the endpoint that really answers
   - only Route objects (APIRoute included) are rate-limited endpoints; Host routes and
-    websocket routes are not walked
+    websocket routes are not walked. A rate-limited endpoint on a plain Starlette
+    Route is refused (Decision 67)
   Checked on every FastAPI minor release from 0.100 to 0.168: direct routes,
   add_api_route / add_route, several methods, path converters, nested routers, the
   same router under two prefixes, mounted FastAPI / Starlette apps and Routers, mounts
@@ -5184,4 +5198,98 @@ DECIDED: CheckResult(allowed, policy_check_results) with one PolicyCheckResult p
   - OPEN: reset_after in a rule result means "seconds until a slot frees up", the
     same name as EscalatingLockout's reset_after (strikes forgiveness, 12); a rename
     (e.g. frees_in) is to be decided with RateLimitInfo
+```
+
+## DECISION 66: How does a 429 raised inside a mounted app become a response?
+
+```text
+Problem: a mounted FastAPI / Starlette app (app.mount("/admin", admin)) has its OWN
+  error handling. A RateLimitedError (or MissingIdentity) raised by an endpoint inside
+  it is not handled there; the sub-app's ServerErrorMiddleware sends a 500, and the
+  main app's handler can no longer answer ("response already started"). Bind walked
+  into mounts to find and count their endpoints (58A, 64B), but rejecting inside a
+  mount was never covered: the tests only exercised allowed requests there.
+  Included routers and mounted plain Routers are not affected: they run inside the
+  main app's error handling.
+
+Options:
+  A) Documentation only     - the app calls install_default_handlers(sub_app) for
+                              every mounted app
+  B) install_default_handlers(app) also walks into mounts
+  C) Binding gives every mounted app the main app's handlers
+  D) The app installs them; binding only checks and reports
+
+Pros / Cons:
+  Docs (A)      - forgetting shows only when a limit is hit inside the mount, often in
+                  production, as a 500; custom handlers copied by hand
+  Walk (B)      - misses mounts added after the call; installs the defaults, not the
+                  app's own handlers
+  Binding (C)   + order-independent: binding runs after every mount exists (64)
+                + mounted apps answer exactly like the main app, custom handlers
+                  included
+                - binding changes the mounted apps' handlers
+  Check (D)     + nothing changed behind the app's back; forgetting fails at startup
+                - one call per mounted app; custom handlers copied by hand
+
+DECIDED: C. During binding:
+  - every mounted app (FastAPI / Starlette, any depth, also inside included routers)
+    is collected; a mounted plain Router is skipped (it has no handlers of its own)
+  - for RateLimitedError and MissingIdentity, the main app's handler (the default from
+    25, or the app's own) is added to every mounted app that has none; a mounted app's
+    own handler is kept
+  - this happens AFTER the strict check: a failed strict binding changes nothing
+  - checked (with the other bind problems, error or warning per strict):
+      * the main app has no handler for one of the two errors ("the app has no
+        exception handler for RateLimitedError, so it would answer 500; ...") - with
+        bind installing the defaults (25) only reachable when the binding step runs on
+        its own
+      * a mounted app that already started before binding ("the app mounted at '/sub'
+        already started before binding, so the rate-limit handlers cannot be added to
+        it"): its handlers were already copied into its stack
+  Why it works at binding time: an app copies its exception handlers into its stack
+  when the stack is built; mounted apps build theirs on their own first request, and
+  binding always completes before a request reaches them (lifespan, or the lazy-bind
+  middleware before routing). The main app's stack is already built by then, so its
+  defaults are installed earlier, by bind(app) at the call line (25).
+```
+
+
+## DECISION 67: Which routes can carry a rate limit?
+
+```text
+Problem: @rate_limit on an endpoint served by a plain Starlette Route (Route("/ping",
+  ping), Mount(routes=[...]), Router(routes=[...]), a mounted Starlette app, FastAPI's
+  app.add_route) failed on every request with KeyError: 'heimdall_request'. FastAPI
+  calls an endpoint with keyword arguments from its dependency injection; Starlette
+  calls endpoint(request) with one positional argument and no dependency injection.
+
+Options:
+  A) FastAPI routes only (v1), refused clearly at bind
+  B) Support both: the wrapper detects a plain Starlette call and reads the request
+     from the positional argument
+
+Pros / Cons:
+  FastAPI only (A)  + the library is fastapi-heimdall: argument and model identities
+                      (from_argument, from_model) need FastAPI's resolved arguments,
+                      which plain Starlette endpoints never have
+                    + the per-request crash becomes one clear message at startup
+                    - plain Starlette routes cannot be limited in v1
+  Both (B)          - would only half-work: request-based identities only
+
+DECIDED: A, for v1.
+  - detected while collecting the rate-limited endpoints: the route must be an
+    fastapi.routing.APIRoute (every FastAPI way of adding an endpoint creates one, and
+    custom route classes subclass it; on 0.137+ the walk takes the included router's
+    original route, still an APIRoute)
+  - ALWAYS an error, in both strict modes (like one app per limiter, 58A): strict=False
+    is for configuration that can be legitimate; this can never work, so a warning
+    would only move the crash to the first request
+    HeimdallTypeError: "endpoint '...': is served by a plain Starlette route at
+    '/plain/ping'; rate limits support FastAPI routes only (@app.get, APIRouter,
+    add_api_route), not starlette.routing.Route"
+  - plain Starlette routes WITHOUT @rate_limit stay allowed (static files, health
+    checks, mounted Starlette apps)
+  - to be documented for users: rate limits work on FastAPI routes - @app.get /
+    @router.post, add_api_route, api_route, included routers, mounted FastAPI apps
+  - revisit after v1 if needed, with request-based identities only
 ```

@@ -15,7 +15,9 @@ from fastapi_heimdall import RateLimiter
 from fastapi_heimdall.binding import _collect_decorated_endpoints, _execute_bind, bind
 from fastapi_heimdall.budget import Budget
 from fastapi_heimdall.checks import CheckResult, LockoutActionCheckResult, MinuteRuleCheckResult, PolicyCheckResult
-from fastapi_heimdall.errors import HeimdallError, HeimdallRuntimeError, HeimdallTypeError
+from fastapi.responses import JSONResponse
+
+from fastapi_heimdall.errors import HeimdallError, HeimdallRuntimeError, HeimdallTypeError, RateLimitedError
 from fastapi_heimdall.handlers import install_default_handlers
 from fastapi_heimdall.identity import IP, Identity
 from fastapi_heimdall.keys import endpoint_route_hash
@@ -45,6 +47,12 @@ class RecordingStorage:
     async def flush(self, prefix): ...
 
 
+def handled_app():
+    app = FastAPI()
+    install_default_handlers(app)
+    return app
+
+
 def make_limiter(**kwargs):
     return RateLimiter(RecordingStorage(), **kwargs)
 
@@ -59,7 +67,7 @@ def client(app):
 
 class TestWalk:
     def test_direct_routes(self):
-        limiter, app = make_limiter(), FastAPI()
+        limiter, app = make_limiter(), handled_app()
 
         @app.get("/a")
         @limiter.rate_limit(POLICY)
@@ -75,7 +83,7 @@ class TestWalk:
         assert templates(app) == [("/a", "GET"), ("/b", "GET"), ("/b", "POST")]
 
     def test_converters_are_kept(self):
-        limiter, app = make_limiter(), FastAPI()
+        limiter, app = make_limiter(), handled_app()
 
         @app.get("/files/{file_path:path}")
         @limiter.rate_limit(POLICY)
@@ -84,7 +92,7 @@ class TestWalk:
         assert templates(app) == [("/files/{file_path:path}", "GET")]
 
     def test_included_routers_with_prefixes_and_nesting(self):
-        limiter, app = make_limiter(), FastAPI()
+        limiter, app = make_limiter(), handled_app()
         outer, inner = APIRouter(prefix="/r1"), APIRouter(prefix="/inner")
 
         @outer.get("/items/{item_id}")
@@ -100,7 +108,7 @@ class TestWalk:
         assert templates(app) == [("/api/r1/items/{item_id}", "GET"), ("/api/r1/lvl2/inner/deep", "POST")]
 
     def test_mounts_at_every_level(self):
-        limiter, app, sub, deeper = make_limiter(), FastAPI(), FastAPI(), FastAPI()
+        limiter, app, sub, deeper = make_limiter(), handled_app(), handled_app(), handled_app()
         router = APIRouter(prefix="/sr")
 
         @router.get("/x")
@@ -116,25 +124,49 @@ class TestWalk:
         app.mount("/sub", sub)
         assert templates(app) == [("/sub/deeper/z", "PATCH"), ("/sub/sr/x", "GET")]
 
-    def test_plain_starlette_mounts_routers_and_apps(self):
-        limiter, app = make_limiter(), FastAPI()
+    @pytest.mark.parametrize("kind", ["mount", "router", "starlette_app"])
+    def test_plain_starlette_routes_are_refused(self, kind):
+        limiter, app = make_limiter(), handled_app()
 
         @limiter.rate_limit(POLICY)
         async def ping(request): ...
 
-        @limiter.rate_limit(POLICY)
-        async def pong(request): ...
+        route = Route("/ping", ping, methods=["POST"])
+        if kind == "mount":
+            app.router.routes.append(Mount("/plain", routes=[route]))
+        elif kind == "router":
+            app.mount("/plain", Router(routes=[route]))
+        else:
+            app.mount("/plain", Starlette(routes=[route]))
+        with pytest.raises(HeimdallTypeError, match=r"is served by a plain Starlette route at '/plain/ping'; rate limits support FastAPI routes only"):
+            templates(app)
+
+    def test_plain_starlette_route_is_refused_even_when_not_strict(self):
+        limiter, app = make_limiter(), handled_app()
 
         @limiter.rate_limit(POLICY)
-        async def star(request): ...
+        async def ping(request): ...
 
-        app.router.routes.append(Mount("/plain", routes=[Route("/ping", ping, methods=["POST"])]))
-        app.mount("/router", Router(routes=[Route("/pong", pong, methods=["POST"])]))
-        app.mount("/starlette", Starlette(routes=[Route("/s", star, methods=["POST"])]))
-        assert templates(app) == [("/plain/ping", "POST"), ("/router/pong", "POST"), ("/starlette/s", "POST")]
+        app.router.routes.append(Route("/ping", ping, methods=["POST"]))
+        with pytest.raises(HeimdallTypeError, match="FastAPI routes only"):
+            _execute_bind(app, strict=False)
+        assert limiter.bound is False
+
+    def test_untagged_plain_starlette_routes_are_allowed(self):
+        limiter, app = make_limiter(), handled_app()
+
+        async def health(request): ...
+
+        @app.get("/x")
+        @limiter.rate_limit(POLICY)
+        async def x(): ...
+
+        app.router.routes.append(Route("/health", health))
+        app.mount("/static", Starlette(routes=[Route("/file", health)]))
+        assert templates(app) == [("/x", "GET")]
 
     def test_root_mount(self):
-        limiter, app, catch_all = make_limiter(), FastAPI(), FastAPI()
+        limiter, app, catch_all = make_limiter(), handled_app(), handled_app()
 
         @catch_all.get("/root")
         @limiter.rate_limit(POLICY)
@@ -147,7 +179,7 @@ class TestWalk:
         class CustomRoute(APIRoute):
             pass
 
-        limiter, app = make_limiter(), FastAPI()
+        limiter, app = make_limiter(), handled_app()
         router = APIRouter(prefix="/custom", route_class=CustomRoute)
 
         @router.get("/x")
@@ -161,7 +193,7 @@ class TestWalk:
 class TestBindLifecycle:
     def make_app(self, limiter=None):
         limiter = limiter or make_limiter()
-        app = FastAPI()
+        app = handled_app()
 
         @app.post("/login")
         @limiter.rate_limit(POLICY)
@@ -187,7 +219,7 @@ class TestBindLifecycle:
         assert limiter.bound is True
 
     def test_bind_can_be_called_before_the_routes_exist(self):
-        limiter, app = make_limiter(), FastAPI()
+        limiter, app = make_limiter(), handled_app()
         bind(app)
         router = APIRouter(prefix="/late")
 
@@ -222,7 +254,7 @@ class TestBindLifecycle:
     @pytest.mark.parametrize(("app", "strict", "message"), [("app", True, "needs a FastAPI / Starlette app"), (None, 1, "strict must be a bool")])
     def test_argument_types(self, app, strict, message):
         with pytest.raises(HeimdallTypeError, match=message):
-            bind(FastAPI() if app is None else app, strict)
+            bind(handled_app() if app is None else app, strict)
 
     def test_never_bound_endpoint_fails_loudly(self):
         app, _ = self.make_app()
@@ -233,7 +265,7 @@ class TestBindLifecycle:
 class TestRequests:
     def test_keys_use_the_full_path_everywhere(self):
         limiter = make_limiter()
-        app, sub = FastAPI(), FastAPI()
+        app, sub = handled_app(), handled_app()
         router, sub_router = APIRouter(prefix="/r"), APIRouter(prefix="/sr")
 
         @app.get("/direct")
@@ -262,7 +294,7 @@ class TestRequests:
 
     def test_rejected_request(self):
         limiter = RateLimiter(RecordingStorage(allowed=False))
-        app = FastAPI()
+        app = handled_app()
         install_default_handlers(app)
 
         @app.get("/x")
@@ -277,7 +309,7 @@ class TestRequests:
 
     def test_exempt_request_is_not_counted(self):
         limiter = make_limiter(exempt=lambda ctx: True)
-        app = FastAPI()
+        app = handled_app()
 
         @app.get("/x")
         @limiter.rate_limit(POLICY)
@@ -291,7 +323,7 @@ class TestRequests:
     def test_disabled_limiter_does_not_count(self):
         limiter = make_limiter()
         limiter.disable()
-        app = FastAPI()
+        app = handled_app()
 
         @app.get("/x")
         @limiter.rate_limit(POLICY)
@@ -306,7 +338,7 @@ class TestRequests:
 class TestChecks:
     def problem_app(self):
         first, second = make_limiter(prefix="p"), make_limiter(prefix="p")
-        app = FastAPI()
+        app = handled_app()
 
         @app.post("/a")
         @first.rate_limit(Policy(Identity.from_argument("username"), MinuteRule(5)))
@@ -369,7 +401,7 @@ class TestChecks:
 
     def test_same_budget_object_is_allowed(self):
         shared = Budget("auth", POLICY)
-        first, second, app = make_limiter(prefix="p"), make_limiter(prefix="p"), FastAPI()
+        first, second, app = make_limiter(prefix="p"), make_limiter(prefix="p"), handled_app()
 
         @app.get("/b1")
         @first.shared_rate_limit(shared)
@@ -390,7 +422,7 @@ class TestChecks:
         @limiter.rate_limit(POLICY)
         async def x(): ...
 
-        first, second = FastAPI(), FastAPI()
+        first, second = handled_app(), handled_app()
         first.include_router(router)
         second.include_router(router)
         _execute_bind(first)
@@ -400,7 +432,7 @@ class TestChecks:
     def test_disabled_limiter_is_logged(self, caplog):
         limiter = make_limiter()
         limiter.disable()
-        app = FastAPI()
+        app = handled_app()
 
         @app.get("/x")
         @limiter.rate_limit(POLICY)
@@ -413,7 +445,7 @@ class TestChecks:
 
 class TestRouterIncludedTwice:
     def test_refused_when_one_route_object_serves_two_paths(self):
-        limiter, app = make_limiter(), FastAPI()
+        limiter, app = make_limiter(), handled_app()
         router = APIRouter()
 
         @router.get("/shared")
@@ -429,3 +461,163 @@ class TestRouterIncludedTwice:
         else:
             _execute_bind(app)
             assert templates(app) == [("/v1/shared", "GET"), ("/v2/shared", "GET")]
+
+
+class TestMountedHandlers:
+    def rejecting_limiter(self):
+        return RateLimiter(RecordingStorage(allowed=False))
+
+    def mounted_endpoint(self, limiter, sub_app, policy=POLICY):
+        @sub_app.get("/x")
+        @limiter.rate_limit(policy)
+        async def x():
+            return {}
+
+    def test_limit_hit_inside_a_mounted_app_is_a_429(self):
+        limiter, app, sub = self.rejecting_limiter(), handled_app(), FastAPI()
+        self.mounted_endpoint(limiter, sub)
+        app.mount("/sub", sub)
+        bind(app)
+        response = client(app).get("/sub/x")
+        assert response.status_code == 429
+        assert response.headers["retry-after"] == "30"
+
+    def test_nested_mounts(self):
+        limiter, app, outer, inner = self.rejecting_limiter(), handled_app(), FastAPI(), FastAPI()
+        self.mounted_endpoint(limiter, inner)
+        outer.mount("/inner", inner)
+        app.mount("/outer", outer)
+        bind(app)
+        assert client(app).get("/outer/inner/x").status_code == 429
+
+    def test_missing_identity_inside_a_mounted_app_is_a_401(self):
+        limiter, app, sub = make_limiter(), handled_app(), FastAPI()
+        self.mounted_endpoint(limiter, sub, Policy(Identity.from_header("X-Api-Key", shared=False, claimed=False), MinuteRule(5)))
+        app.mount("/sub", sub)
+        bind(app)
+        response = client(app).get("/sub/x")
+        assert response.status_code == 401
+        assert response.json()["error"] == "identity_missing"
+
+    def test_the_root_apps_custom_handler_is_used_inside_mounts(self):
+        limiter, app, sub = self.rejecting_limiter(), handled_app(), FastAPI()
+
+        @app.exception_handler(RateLimitedError)
+        async def custom(request, exc):
+            return JSONResponse({"custom": True}, status_code=503)
+
+        self.mounted_endpoint(limiter, sub)
+        app.mount("/sub", sub)
+        bind(app)
+        response = client(app).get("/sub/x")
+        assert (response.status_code, response.json()) == (503, {"custom": True})
+
+    def test_a_mounted_apps_own_handler_is_kept(self):
+        limiter, app, sub = self.rejecting_limiter(), handled_app(), FastAPI()
+
+        @sub.exception_handler(RateLimitedError)
+        async def own(request, exc):
+            return JSONResponse({"own": True}, status_code=429)
+
+        self.mounted_endpoint(limiter, sub)
+        app.mount("/sub", sub)
+        bind(app)
+        assert client(app).get("/sub/x").json() == {"own": True}
+
+    def test_mounted_router_needs_no_handlers(self):
+        limiter, app, router = self.rejecting_limiter(), handled_app(), APIRouter()
+
+        @router.get("/ping")
+        @limiter.rate_limit(POLICY)
+        async def ping():
+            return {}
+
+        app.mount("/router", router)
+        bind(app)
+        assert client(app).get("/router/ping").status_code == 429
+
+    def test_bind_installs_the_default_handlers_on_the_main_app(self):
+        limiter, app, sub = self.rejecting_limiter(), FastAPI(), FastAPI()
+
+        @app.get("/x")
+        @limiter.rate_limit(POLICY)
+        async def x():
+            return {}
+
+        self.mounted_endpoint(limiter, sub)
+        app.mount("/sub", sub)
+        bind(app)
+        assert RateLimitedError in app.exception_handlers
+        assert [client(app).get(url).status_code for url in ("/x", "/sub/x")] == [429, 429]
+
+    def test_a_custom_handler_added_after_bind_still_wins(self):
+        limiter, app, sub = self.rejecting_limiter(), FastAPI(), FastAPI()
+
+        @app.get("/x")
+        @limiter.rate_limit(POLICY)
+        async def x():
+            return {}
+
+        self.mounted_endpoint(limiter, sub)
+        app.mount("/sub", sub)
+        bind(app)
+
+        @app.exception_handler(RateLimitedError)
+        async def custom(request, exc):
+            return JSONResponse({"custom": True}, status_code=503)
+
+        test_client = client(app)
+        assert [test_client.get(url).status_code for url in ("/x", "/sub/x")] == [503, 503]
+
+    def test_root_without_handlers_is_a_strict_problem(self):
+        limiter, app = make_limiter(), FastAPI()
+
+        @app.get("/x")
+        @limiter.rate_limit(POLICY)
+        async def x(): ...
+
+        with pytest.raises(HeimdallRuntimeError) as info:
+            _execute_bind(app, strict=True)
+        assert "no exception handler for RateLimitedError" in str(info.value)
+        assert "no exception handler for MissingIdentity" in str(info.value)
+
+    def test_root_without_handlers_warns_when_not_strict(self):
+        limiter, app = make_limiter(), FastAPI()
+
+        @app.get("/x")
+        @limiter.rate_limit(POLICY)
+        async def x(): ...
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            _execute_bind(app, strict=False)
+        assert sum("no exception handler" in str(item.message) for item in caught) == 2
+        assert limiter.bound
+
+    def test_app_without_rate_limits_needs_no_handlers(self):
+        app = FastAPI()
+
+        @app.get("/free")
+        async def free(): ...
+
+        _execute_bind(app, strict=True)
+
+    def test_a_failed_strict_bind_does_not_change_mounted_apps(self):
+        limiter, app, sub = make_limiter(), handled_app(), FastAPI()
+        self.mounted_endpoint(limiter, sub)
+
+        @limiter.rate_limit(POLICY)
+        async def orphan(): ...
+
+        app.mount("/sub", sub)
+        with pytest.raises(HeimdallRuntimeError):
+            _execute_bind(app, strict=True)
+        assert RateLimitedError not in sub.exception_handlers
+
+    def test_mounted_app_that_already_started_is_reported(self):
+        limiter, app, sub = make_limiter(), handled_app(), FastAPI()
+        self.mounted_endpoint(limiter, sub)
+        app.mount("/sub", sub)
+        TestClient(sub).get("/")
+        with pytest.raises(HeimdallRuntimeError, match="mounted at '/sub' already started before binding"):
+            _execute_bind(app, strict=True)

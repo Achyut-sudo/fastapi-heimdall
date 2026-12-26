@@ -16,6 +16,7 @@ from fastapi_heimdall.identity import IP
 from fastapi_heimdall.policy import Policy
 from fastapi_heimdall.rules import MinuteRule
 from fastapi_heimdall.binding import bind
+from fastapi_heimdall.handlers import install_default_handlers
 from fastapi_heimdall.errors import ExemptResolverError, HeimdallRuntimeError
 from fastapi_heimdall.limits import _EndpointLimit, _SharedLimit
 from fastapi_heimdall.settings import KeySettings, LogSettings
@@ -196,6 +197,7 @@ class CountingStorage(FakeStorage):
 
 def serve(limiter, endpoint, path="/x"):
     app = FastAPI()
+    install_default_handlers(app)
     app.add_api_route(path, endpoint, methods=["GET"])
     bind(app)
     return make_client(app, raise_server_exceptions=False)
@@ -381,6 +383,7 @@ class TestExemptCalls:
             return {}
 
         app = FastAPI()
+        install_default_handlers(app)
         app.add_api_route("/x", endpoint, methods=["GET"])
         bind(app)
         with pytest.raises(ExemptResolverError, match=message):
