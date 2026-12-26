@@ -247,7 +247,7 @@ publishable on its own. An app uses it like any third-party library.
   Decision 55 (new) - non-public attributes and methods use ONE leading underscore;
                       classes not meant for subclassing are marked @typing.final.
                       Refactor parked until the non-Redis core is stable.
-  Decision 56 (new) - RateLimiter(storage, *, prefix="rl", default_policy,
+  Decision 56 (new) - RateLimiter(storage, prefix, *, default_policy,
                       default_budget, exempt, long_keys, hash_value, logger_name,
                       log_values, log_hash_values): flat settings (KeySettings /
                       LogSettings built inside); shared_rate_limit() without a
@@ -321,6 +321,10 @@ publishable on its own. An app uses it like any third-party library.
                       milliseconds), a second for settle; StorageUnavailableError for
                       connection errors; Redis 6.2+.
   Updated for 71    - Decisions 20C, 54, 59 (planned -> decided), the Redis version.
+  Decision 72 (new) - RateLimitInfo: an endpoint parameter annotated RateLimitInfo | None
+                      receives the request's per-rule usage (tightest first), or None
+                      when nothing was checked; the library never adds headers.
+  Updated for 72    - Decisions 61 (parked -> decided), 65E (reset_after naming closed).
 ```
 
 ## CORE CONCEPTS
@@ -4862,7 +4866,7 @@ DECIDED: B. (REVISED by Decision 61: the check classes live in checks.py, keys a
     retry_after  a PROPERTY, computed from the results: the longest locked_for > 0
                  among the policies that report it (20B, 11); None if none
     action_check_results  a property: the action result of every policy
-    The per-rule results are the groundwork for RateLimitInfo (parked).
+    The per-rule results are what RateLimitInfo is built from (72).
 
   Storage (Protocol):
     check_and_record(checks, request_id) -> CheckResult
@@ -5221,9 +5225,10 @@ DECIDED: CheckResult(allowed, policy_check_results) with one PolicyCheckResult p
     locks are rounded up, so they are always at least 1
   - retry_after is computed from the action results (60), so storages cannot get
     Decision 11's rule wrong
-  - OPEN: reset_after in a rule result means "seconds until a slot frees up", the
-    same name as EscalatingLockout's reset_after (strikes forgiveness, 12); a rename
-    (e.g. frees_in) is to be decided with RateLimitInfo
+  - reset_after in a rule result means "seconds until a slot frees up", the same name
+    as EscalatingLockout's reset_after (strikes forgiveness, 12). CLOSED by 72: the
+    public RateLimitInfo calls it reset (the IETF RateLimit name); the internal result
+    keeps reset_after, which apps never see
 ```
 
 ## DECISION 66: How does a 429 raised inside a mounted app become a response?
@@ -5534,4 +5539,96 @@ DECIDED:
   the repr. They are skipped when no Redis is reachable (HEIMDALL_TEST_REDIS_URL).
   Checked: 4 uvicorn workers, 60 simultaneous requests, limit 10 -> exactly 10
   allowed with RedisStorage (40 with InMemoryStorage: one count per worker).
+```
+
+
+## DECISION 72: How does an endpoint learn its rate-limit usage?
+
+```text
+Problem: an endpoint may want to know how much room the caller has left, e.g. to
+  answer "2 attempts left" or to set its own RateLimit headers. The storages already
+  return the per-rule counts in every CheckResult (65E); the question is how the app
+  gets them, in which shape, and what it gets when nothing was checked.
+
+72A: How does the information reach the app?
+  A) Injected into the endpoint by type annotation
+  B) Automatic response headers (RateLimit-Limit / -Remaining / -Reset)
+  C) On the request (request.state)
+  D) A and B, headers opt-in per limit
+  A  + explicit: only endpoints that ask for it get it, usable in their own logic
+     + the library never changes a response on its own
+  B  + standard for public APIs, no endpoint code
+     - shows attackers how much room they have (login, OTP endpoints)
+  C  - invisible in the signature, untyped, easy to miss
+  D  - a header option to design, document and test, for what one line of app code
+       already does
+  DECIDED: A. The app gets the full object and decides what, if anything, reaches
+  the client (its own header names and format). A header helper can be added later
+  without breaking anything.
+
+72B: What does it contain?
+  A) Only the tightest rule
+  B) Every policy and rule, as the storage returned them
+  C) Both: everything, plus a shortcut to the tightest rule
+  DECIDED: C, in fastapi_heimdall.info (one public path, 53):
+    RuleInfo(window, limit, remaining, reset)      window in seconds (60 / 3600 /
+                                                   86400); reset = seconds until a
+                                                   slot frees up, 0 = nothing counted
+    PolicyInfo(name, rule_infos)                   rule_infos sorted tightest first
+    RateLimitInfo(policy_infos)                    policy_infos sorted by their
+                                                   tightest rule
+    RateLimitInfo.tightest -> Tightest(policy, rule)   a NamedTuple: unpacks, and
+                                                   has names
+  - tightest = the rule that will reject soonest: the fewest remaining across all
+    policies; on a tie, the larger reset (the longer wait)
+  - sorted once, in __post_init__ (frozen, slotted dataclasses, validated), so
+    tightest is policy_infos[0].rule_infos[0]: O(1), no search, and it cannot
+    disagree with the data (nothing stored twice)
+  - top-level limit / remaining / reset fields were rejected: they read like the
+    whole endpoint's limit, when they are one rule's
+  - no lock or strike fields: the endpoint only runs for an allowed request, where
+    no policy is locked, so they would always be 0; strike counts stay internal
+  - reset, not reset_after: the IETF RateLimit name, and it closes 65E's naming
+    clash with EscalatingLockout's reset_after
+  - its own classes, not the CheckResult: the storage contract (60) can change
+    without changing what apps see
+  - one object, not a minimal and a full mode: both levels come from the same
+    storage result, so a mode would add API without saving anything
+
+72C: What does the endpoint get when nothing was checked?
+  Cases: an exempt request; FAIL_OPEN during a storage outage (68); a disabled
+  limiter or limit. (A rejected request never reaches the endpoint.)
+  A) None
+  B) An "unchecked" RateLimitInfo with a flag
+  C) "Unlimited" values
+  B  - tightest has nothing to return; forgetting the flag shows made-up numbers
+  C  - misleading: not counted is not unlimited
+  DECIDED: A, None.
+
+72D: The annotation and its rules (checked when the decorator is applied)
+  - RateLimitInfo | None (any spelling: None | RateLimitInfo, Optional[...],
+    Union[...], or a string annotation - read with inspect.signature(eval_str=True))
+    -> injected; detected by comparing the union's members as a set
+  - plain RateLimitInfo -> HeimdallTypeError: the hint would claim it is never None
+  - two such parameters -> HeimdallTypeError (ambiguous)
+  - a default: none, or exactly None; any other -> HeimdallValueError (the library
+    always passes a value; = None also satisfies Python's parameter-order rule)
+  - any other annotation that mentions RateLimitInfo anywhere (a union with other
+    types, Annotated[...], list[...]; found by walking get_args) -> HeimdallTypeError:
+    it must be exactly RateLimitInfo | None
+  - positional-only, *args or **kwargs -> HeimdallTypeError: the wrapper passes the
+    value by keyword
+
+72E: Wiring
+  - the parameter is removed from the wrapper's __signature__, so FastAPI never
+    reads it from the request and OpenAPI does not show it
+  - __enforce returns the CheckResult, or None (exempt, FAIL_OPEN); the wrapper
+    builds the RateLimitInfo and passes it by keyword under the endpoint's own name,
+    AFTER the check, so identity resolvers never see it
+  - endpoints without the parameter never build it (known at decoration time)
+
+  Tests: the classes (validation, sorting, ties, tightest), building from a
+  CheckResult, injection in a real app (allowed, exempt, disabled, FAIL_OPEN, a
+  rejected request, a sync endpoint with a body), hidden from FastAPI and OpenAPI,
+  and every annotation rule.
 ```

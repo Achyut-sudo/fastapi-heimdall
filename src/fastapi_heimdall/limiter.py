@@ -1,14 +1,20 @@
 from collections.abc import Callable
 from functools import wraps 
 import inspect
+import types
 from types import MappingProxyType
+from typing import get_args
+from typing import get_origin
 from typing import Iterable
+from typing import Union
+
 
 from fastapi import Request
 from starlette.concurrency import run_in_threadpool
 from starlette.routing import Route
 
 from fastapi_heimdall.budget import Budget
+from fastapi_heimdall.checks import CheckResult
 from fastapi_heimdall.checks import PolicyCheck
 from fastapi_heimdall.contants import LimitterConstants
 from fastapi_heimdall.enums import CountMode
@@ -21,6 +27,7 @@ from fastapi_heimdall.errors import HeimdallValueError
 from fastapi_heimdall.errors import RateLimitedError
 from fastapi_heimdall.errors import StorageUnavailableError
 from fastapi_heimdall.errors import UnknownBudgetError
+from fastapi_heimdall.info import RateLimitInfo
 from fastapi_heimdall.limits import EndpointExempt
 from fastapi_heimdall.limits import _EndpointLimit
 from fastapi_heimdall.limits import _Limit
@@ -62,6 +69,18 @@ __all__ = [
 #         )
 #     raise HeimdallTypeError(f"unsupported action {type(action).__name__}")
 
+
+def _mentions_rate_limit_info(annotation) -> bool :
+    if annotation is RateLimitInfo :
+        return True
+    return any(_mentions_rate_limit_info(arg) for arg in get_args(annotation))
+
+
+# RateLimitInfo | None in any spelling; set comparison ignores member order
+def _is_rate_limit_info_optional_annotation(annotation) -> bool :
+    if get_origin(annotation) in (Union, types.UnionType) :
+        return set(get_args(annotation)) == {RateLimitInfo, type(None)}
+    return False
 
 
 class RateLimiter :
@@ -252,7 +271,7 @@ class RateLimiter :
             raise ExemptResolverError(limit.owner, f"must return True or False, got {type(result).__name__}")
         return result
 
-    async def __enforce(self, limit : _Limit, request : Request, endpoint_kwargs : dict) -> None :
+    async def __enforce(self, limit : _Limit, request : Request, endpoint_kwargs : dict) -> CheckResult | None  :
         if not self.bound :
             raise HeimdallRuntimeError(
                 f"{limit.owner}: is rate-limited but was never bound; call fastapi_heimdall.bind(app) "
@@ -260,7 +279,7 @@ class RateLimiter :
             )
 
         # route = _Route(request.scope["route"].path, request.method)
-        if not isinstance(request.scope["route"], Route) :
+        if not isinstance(request.scope.get("route"), Route) :
             raise HeimdallRuntimeError(
                 f"{limit.owner}: the request has no Starlette route; rate limits work only on HTTP routes"
             )
@@ -315,6 +334,8 @@ class RateLimiter :
             logger=self._log_settings.logger,
         )
 
+        return result
+
 
     def __build_wrapper(self, func : Callable, limit : _Limit) -> Callable :
 
@@ -322,17 +343,54 @@ class RateLimiter :
         parameters = list(signature.parameters.values())
 
         request_param= None 
+        rate_info_param = None 
 
-        for parameter in parameters : 
+        for parameter in parameters :
 
-            if not inspect.isclass(parameter.annotation) :
-                continue 
-            if not issubclass(parameter.annotation, Request) :
-                continue 
+            if request_param is None :
+                
+                if inspect.isclass(parameter.annotation) and issubclass(parameter.annotation, Request) :
+                    request_param = parameter
 
-            request_param = parameter
-            break 
+        
+            if parameter.annotation  is RateLimitInfo :
+                raise HeimdallTypeError(
+                    f"{limit.owner}: parameter {parameter.name!r} is annotated RateLimitInfo, but it is None for exempt "
+                    f"requests, FAIL_OPEN during a storage outage and a disabled limiter; annotate it as RateLimitInfo | None"
+                )
 
+            if _mentions_rate_limit_info(parameter.annotation) :
+
+                if _is_rate_limit_info_optional_annotation(parameter.annotation):
+
+                    if parameter.kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY) :
+                        raise HeimdallTypeError(
+                            f"{limit.owner}: parameter {parameter.name!r} receives RateLimitInfo by keyword, so it "
+                            f"cannot be positional-only, *args or **kwargs"
+                        )
+
+                    if rate_info_param is not None :
+                        raise HeimdallTypeError(
+                            f"{limit.owner}: only one parameter can receive RateLimitInfo, got "
+                            f"{rate_info_param.name!r} and {parameter.name!r}"
+                        )
+
+                    if parameter.default is not inspect.Parameter.empty and parameter.default is not None :
+                        raise HeimdallValueError(
+                            f"{limit.owner}: parameter {parameter.name!r}: RateLimitInfo | None can only default to None, "
+                            f"got {parameter.default!r}"
+                        )
+                    
+                    rate_info_param = parameter
+
+                else :
+
+                    raise HeimdallTypeError(
+                        f"{limit.owner}: parameter {parameter.name!r} must be annotated exactly RateLimitInfo | None, "
+                        f"got {parameter.annotation!r}"
+                    )
+                
+        
         request_name = request_param.name if request_param is not None else None
         hidden_request = request_name is None
         if hidden_request :
@@ -350,6 +408,10 @@ class RateLimiter :
 
         is_async = inspect.iscoroutinefunction(func)
 
+        if rate_info_param is not None :
+            # FastAPI must not read it from the request; the wrapper fills it in
+            parameters.remove(rate_info_param)
+
         @wraps(func)
         async def wrapper(*args, **kwargs) :
             if hidden_request :
@@ -357,8 +419,16 @@ class RateLimiter :
             else :
                 request = kwargs[request_name]
 
+            check_result = None 
             if limit.is_enabled :
-                await self.__enforce(limit, request, kwargs)
+                check_result = await self.__enforce(limit, request, kwargs)
+
+            if rate_info_param is not None :
+                # added after __enforce, so identity resolvers never see it
+                rate_limit_info = None
+                if check_result is not None :
+                    rate_limit_info = RateLimitInfo._from_check_result(check_result)
+                kwargs[rate_info_param.name] = rate_limit_info
 
             if is_async :
                 return await func(*args, **kwargs)

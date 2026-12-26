@@ -177,7 +177,7 @@ class _Limit(ABC) :
         if not isinstance(method,str) :
             raise HeimdallTypeError(f"{self.owner}: method must be a str, got {method!r}")
         route_obj = _Route(route_template,method, starlette_route)
-        key = (id(starlette_route),method)
+        key = (id(starlette_route),route_obj.method.upper())
         if key in self._routes and route_obj != self._routes[key] :
             raise HeimdallValueError(
                 f"{self.owner}: {method} is reachable under two paths through one route "
@@ -239,7 +239,7 @@ class _Limit(ABC) :
         if not isinstance(method,str) : 
             raise HeimdallTypeError(f"{self.owner}: method must be a str, got {method!r}")
 
-        return self._routes.get((id(starlette_route),method),None)
+        return self._routes.get((id(starlette_route),method.upper()),None)
     
 class _EndpointLimit(_Limit) :
 
