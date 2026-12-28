@@ -117,7 +117,7 @@ def test_the_options_override_the_timing():
 def test_the_full_run_and_the_sessions():
     runs, _ = expand(SCENARIOS, Options())
     hours = sum(run.estimated_seconds(Options()) for run in runs) / 3600
-    assert 21 <= hours <= 22
+    assert 20 <= hours <= 21
     per_group = {}
     for run in runs:
         per_group[run.scenario["group"]] = per_group.get(run.scenario["group"], 0) + run.estimated_seconds(Options()) / 3600
@@ -165,6 +165,6 @@ def test_an_excluded_combination_is_skipped_with_its_reason():
 def test_the_soak_measures_limited_only():
     runs, _ = expand(SCENARIOS, Options(scenarios=("stability/soak/steady",), storages=("redis",)))
     assert runs[0].targets == ("limited",)
-    assert runs[0].estimated_seconds(Options()) == 5 + 30 + 45 * 60
+    assert runs[0].estimated_seconds(Options()) == 5 + 30 + 30 + 9 * 300 + 65
     other, _ = expand(SCENARIOS, Options(scenarios=("cost/check/allowed",), storages=("redis",), workers=(1,), concurrency=(1,)))
     assert other[0].targets == ("limited", "baseline")

@@ -83,7 +83,7 @@ over **internal IP addresses**:
   - **`configuration`:** a 10-second warm-up, then 3 runs of 30 seconds. Its scenarios
     compare variants with each other under steady load, which 30 seconds measures well,
     and it holds 156 of the 250 runs: the full lengths would make the whole benchmark
-    take about 32 hours instead of about 21.
+    take about 32 hours instead of about 20 h 40 min.
   - `--profile half` halves every warm-up and run (30-second runs; 15 seconds for
     `configuration`), for when there is less time; `--profile full`, the default, is the
     timing above. `--duration` sets the seconds per run exactly, for every group, and
@@ -213,7 +213,7 @@ exceeded and the action is applied, writing the lockout and strike keys).
 | `correctness/exactness/bursts` | bursts of 1000 simultaneous requests against a limit of 100, repeated 20 times | memory, redis, memorystore | 1, 4 (memory: 1 only) | 1000 (the burst) | one | exactly 100 allowed per burst |
 | `stability/soak/steady` | 45 minutes at a steady rate, many distinct callers, short windows; `wrk2`; `/limited` only (its checks are about the limiter) | memory, redis | 4 | rate: 50 % of the maximum | many | latency and process memory flat (memory's lazy expiry measured); Redis keys expire, no build-up |
 | `stability/outage/fail-open` | `FAIL_OPEN`; redis: Redis stopped (refused connections), and in a separate run frozen (nothing answers), then brought back, during the load; memorystore: a manual failover during the load; socket timeouts 0.5 s and the defaults | redis, memorystore | 4 | 50 | many | 200 during the outage; recovery without a restart |
-| `stability/outage/fail-closed` | the same with `FAIL_CLOSED` | redis, memorystore | 4 | 50 | many | 503 during the outage; recovery without a restart |
+| `stability/outage/fail-closed` | the same with `FAIL_CLOSED`; both outage scenarios measure `/limited` only | redis, memorystore | 4 | 50 | many | 503 during the outage; recovery without a restart |
 
 `memory` has no backend, so it cannot fail: the outage scenarios do not run with it.
 
@@ -293,14 +293,14 @@ sessions are merged by the report. The planned sessions (times from `--dry-run`)
 
 | Session | Groups | Runs | Time |
 |---|---|---|---|
-| 1 | `cost`, `features`, `correctness` | 41 | about 4 h 30 min |
+| 1 | `cost`, `features`, `correctness` | 41 | about 4 h 15 min |
 | 2 | `configuration` | 156 | about 8 h 55 min |
-| 3 | `load` | 42 | about 5 h |
-| 4 | `stability` | 14 | about 3 h |
+| 3 | `load` | 42 | about 5 h 05 min |
+| 4 | `stability` | 14 | about 2 h 20 min |
 
-With `--profile half`, the sessions take about 2 h 20 min, 4 h 35 min, 2 h 30 min and
-2 h 15 min (the soak keeps its full length): about 11 h 35 min in total, instead of
-about 21 hours.
+With `--profile half`, the sessions take about 2 h 10 min, 4 h 35 min, 2 h 40 min and
+2 h (the soak keeps its full length): about 11 h 25 min in total, instead of about
+20 h 40 min.
 
 Merged sessions stay comparable because:
 
@@ -404,7 +404,7 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
    `hey`.
 10. **Run lengths are set per group** (`configuration`: a 10-second warm-up and 3 runs of
     30 seconds; every other group: 30 seconds and 3 runs of 60 seconds), which brings the
-    full run from about 32 hours to about 21; **a full run is split into sessions by
+    full run from about 32 hours to about 20 h 40 min; **a full run is split into sessions by
     group,** merged by the report, with the same versions required in every session.
 
 11. **Checks before the load use a check copy of each scenario** (limits of 3, locks of
@@ -458,6 +458,19 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
     memory stay flat, keys expire), and `/baseline` has no limiter, so a 45-minute soak
     of it would add nothing; this saves about 1.5 hours of the `stability` session.
     A scenario's `targets` lists the targets it measures (default: both).
+19. **The outages measure `/limited` only,** like the soak: `/baseline` does not use
+    Redis, so breaking Redis while it is measured shows nothing, and it emptied Redis
+    before the recovery check counted the keys (the check now counts them right after
+    `/limited`'s last segment). This halves the outage runs' time.
+20. **The app's Redis client uses a `BlockingConnectionPool` with `max_connections=1000`
+    and a 5-second wait `timeout`,** recorded in each run's spec. redis-py's default
+    async pool allows 100 connections per process and fails the 101st simultaneous
+    command at once, which the library rightly treats as an outage (Decision 76), so
+    the bursts and concurrency 200 would measure the pool, not the limiter. 1000 is the
+    most one worker holds at once (a burst on 1 worker), so requests practically never
+    wait; blocking is only a safety net. The missing warning about the default pool in
+    the library's `redis.md` is parked for 0.1.1. Considered: the default pool (as the
+    docs show) and a plain larger pool (fails instead of waiting if ever exceeded).
 
 ## Open questions
 

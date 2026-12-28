@@ -40,6 +40,7 @@ class LocalTarget :
     def __init__(self) :
         self._app = None
         self._port = None
+        self._owns_redis = False
 
     def unavailable(self, storage : str) -> str | None :
         if storage in UNAVAILABLE_STORAGES :
@@ -61,6 +62,7 @@ class LocalTarget :
         return redis.Redis.from_url(self.redis_url())
 
     def start_redis(self) -> None :
+        self._owns_redis = True
         running = _docker("ps", "--filter", f"name=^{REDIS_CONTAINER}$", "--format", "{{.Names}}").stdout.strip()
         if running != REDIS_CONTAINER :
             _docker("rm", "-f", REDIS_CONTAINER, check=False)
@@ -68,11 +70,33 @@ class LocalTarget :
                 "run", "-d", "--rm", "--name", REDIS_CONTAINER, "-p", f"127.0.0.1:{REDIS_PORT}:6379",
                 REDIS_IMAGE, "redis-server", "--save", "", "--appendonly", "no",
             )
+        self._wait_for_redis()
+
+    def _wait_for_redis(self) -> None :
         for _ in range(100) :
             if _docker("exec", REDIS_CONTAINER, "redis-cli", "ping", check=False).stdout.strip() == "PONG" :
                 return
             time.sleep(0.1)
         raise TargetError(f"the {REDIS_CONTAINER} container did not answer PING")
+
+    def break_redis(self, kind : str) -> None :
+        match kind :
+            case "stop" :
+                _docker("stop", "-t", "1", REDIS_CONTAINER)
+            case "freeze" :
+                _docker("pause", REDIS_CONTAINER)
+            case _ :
+                raise TargetError(f"the local target cannot cause a {kind!r} outage")
+
+    def restore_redis(self, kind : str) -> None :
+        match kind :
+            case "stop" :
+                self.start_redis()
+            case "freeze" :
+                _docker("unpause", REDIS_CONTAINER)
+                self._wait_for_redis()
+            case _ :
+                raise TargetError(f"the local target cannot end a {kind!r} outage")
 
     def flush_redis(self) -> None :
         _docker("exec", REDIS_CONTAINER, "redis-cli", "FLUSHALL")
@@ -115,6 +139,11 @@ class LocalTarget :
             return health
         raise TargetError(f"the app did not answer /health within {timeout:.0f} seconds")
 
+    def app_pid(self) -> int :
+        if self._app is None :
+            raise TargetError("the app is not running")
+        return self._app.pid
+
     def app_usage(self) -> dict :
         from orchestrator.collect import process_tree
         if self._app is None :
@@ -141,4 +170,9 @@ class LocalTarget :
 
     def close(self) -> None :
         self.stop_app()
+        if not self._owns_redis :
+            return
+        self._owns_redis = False
+        if _docker("ps", "-a", "--filter", f"name=^{REDIS_CONTAINER}$", "--filter", "status=paused", "--format", "{{.Names}}", check=False).stdout.strip() :
+            _docker("unpause", REDIS_CONTAINER, check=False)
         self.stop_redis()

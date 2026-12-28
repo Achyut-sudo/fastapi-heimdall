@@ -69,7 +69,7 @@ def no_checks(monkeypatch):
 def fake_load(monkeypatch):
     calls = []
 
-    def load(target, run, base_url, lua, seconds, result):
+    def load(target, run, base_url, lua, seconds, result, **options):
         calls.append((run.path, lua.name, seconds, result.name if result else None))
         if result is None:
             return None
@@ -149,15 +149,18 @@ def test_a_failure_is_recorded_and_the_session_continues(tmp_path, fake_load):
     assert runner.exit_code(outcome) == 1
 
 
+class NoWrk2Target(FakeTarget):
+    def tool_missing(self, tool):
+        return "wrk2 is not installed on this machine" if tool == "wrk2" else None
+
+
 def test_runs_that_cannot_run_here_are_skipped_with_reasons(tmp_path, fake_load):
-    runs = _runs(scenarios=("cost/check/allowed", "load/rate", "correctness", "stability"), storages=("memory", "redis", "memorystore"), workers=(1, 4))
-    outcome = runner.execute(runs, Options(runs=1, duration=1), FakeTarget(), tmp_path)
+    runs = _runs(scenarios=("cost/check/allowed", "load/rate", "stability/soak"), storages=("memory", "redis", "memorystore"), workers=(1, 4))
+    outcome = runner.execute(runs, Options(runs=1, duration=1), NoWrk2Target(), tmp_path)
     reasons = dict(outcome.skipped)
     assert reasons["cost/check/allowed/memorystore/w1-c1"] == "not here"
-    assert reasons["load/rate/near-saturation/redis/w1-r50"].startswith("rate runs need")
-    assert reasons["correctness/exactness/bursts/redis/w1-c1000"].startswith("bursts are run")
-    assert reasons["stability/soak/steady/redis/w4-r50"].startswith("the soak")
-    assert reasons["stability/outage/fail-open/redis/w4-c50/timeout-0.5s/stop"].startswith("outages")
+    assert reasons["load/rate/near-saturation/redis/w1-r50"] == "wrk2 is not installed on this machine"
+    assert reasons["stability/soak/steady/redis/w4-r50"] == "wrk2 is not installed on this machine"
     assert all(path.startswith("cost/check/allowed/") for path in outcome.completed)
 
 

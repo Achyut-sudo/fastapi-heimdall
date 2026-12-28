@@ -3,6 +3,12 @@ from dataclasses import dataclass, field
 import catalogue
 
 RESTART_SECONDS = 5
+CALIBRATION_SECONDS = 30
+SOAK_SEGMENT_SECONDS = 300
+EXPIRY_WAIT_SECONDS = 65
+RECOVERY_SECONDS = 5
+RESTORE_SECONDS = 10
+BURST_SECONDS = 1.5
 PROFILES = {"full": 1.0, "half": 0.5}
 
 
@@ -45,6 +51,29 @@ class Run:
     outage : str | None = None
 
     @property
+    def kind(self) -> str :
+        if "burst" in self.scenario :
+            return "burst"
+        if "duration_minutes" in self.scenario :
+            return "soak"
+        if self.outage is not None :
+            return "outage"
+        return "rate" if self.load[0] == "rate" else "steady"
+
+    @property
+    def tools(self) -> set[str] :
+        match self.kind :
+            case "burst" :
+                return set()
+            case "rate" | "soak" :
+                return {self.scenario["tool"], "wrk"}
+        return {self.scenario["tool"]}
+
+    @property
+    def soak_segments(self) -> int :
+        return max(1, self.scenario["duration_minutes"] * 60 // SOAK_SEGMENT_SECONDS)
+
+    @property
     def targets(self) -> tuple[str, ...] :
         return tuple(self.scenario.get("targets", catalogue.TARGETS))
 
@@ -74,12 +103,17 @@ class Run:
 
     def estimated_seconds(self, options : Options) -> int :
         timing = self.timing(options)
-        if "duration_minutes" in self.scenario :
-            measured = self.scenario["duration_minutes"] * 60
-        elif "burst" in self.scenario :
-            measured = self.scenario["burst"]["repeat"] * 2
-        else :
-            measured = timing["runs"] * timing["run_seconds"]
+        match self.kind :
+            case "burst" :
+                return RESTART_SECONDS + round(self.scenario["burst"]["repeat"] * BURST_SECONDS)
+            case "soak" :
+                return RESTART_SECONDS + CALIBRATION_SECONDS + timing["warmup_seconds"] + self.soak_segments * SOAK_SEGMENT_SECONDS + EXPIRY_WAIT_SECONDS
+            case "outage" :
+                measured = 3 * timing["run_seconds"] + RECOVERY_SECONDS + RESTORE_SECONDS
+            case "rate" :
+                measured = timing["runs"] * timing["run_seconds"] + CALIBRATION_SECONDS // len(self.targets)
+            case _ :
+                measured = timing["runs"] * timing["run_seconds"]
         return RESTART_SECONDS + len(self.targets) * (timing["warmup_seconds"] + measured)
 
 

@@ -28,6 +28,7 @@ SIGNED_HEADER = "x-bench-signed"
 FAIL_HEADER = "x-bench-fail"
 DEPENDENCY_HEADER = "x-bench-key"
 RULES = {"minute": MinuteRule, "hour": HourRule, "day": DayRule}
+REDIS_POOL = {"max_connections": 1000, "timeout": 5}
 
 
 class LibraryMismatchError(RuntimeError):
@@ -146,7 +147,8 @@ def build_storage(spec : dict) :
         return InMemoryStorage()
     timeout = spec.get("socket_timeout")
     options = {} if timeout is None else {"socket_connect_timeout": timeout, "socket_timeout": timeout}
-    return RedisStorage(redis.Redis.from_url(spec["redis_url"], **options))
+    pool = redis.BlockingConnectionPool.from_url(spec["redis_url"], **spec.get("redis_pool", REDIS_POOL), **options)
+    return RedisStorage(redis.Redis(connection_pool=pool))
 
 
 def _read_key(x_bench_key : str = Header()) -> str :

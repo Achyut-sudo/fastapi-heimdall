@@ -131,3 +131,14 @@ def test_create_app_from_env(tmp_path, monkeypatch):
     monkeypatch.setenv("BENCH_SPEC", str(path))
     with TestClient(main.create_app_from_env(), client=("203.0.113.5", 1)) as client:
         assert client.get("/health").json()["scenario"] == "cost/check/allowed"
+
+
+def test_redis_uses_a_large_blocking_pool():
+    import redis.asyncio as redis
+    from app.main import REDIS_POOL, build_storage
+    storage = build_storage({"storage": "redis", "redis_url": "redis://127.0.0.1:1/0", "socket_timeout": 0.5})
+    pool = storage._client.connection_pool if hasattr(storage, "_client") else next(value for value in vars(storage).values() if isinstance(value, redis.Redis)).connection_pool
+    assert isinstance(pool, redis.BlockingConnectionPool)
+    assert pool.max_connections == REDIS_POOL["max_connections"] == 1000
+    assert pool.timeout == 5
+    assert pool.connection_kwargs["socket_timeout"] == 0.5

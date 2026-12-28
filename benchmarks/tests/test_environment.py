@@ -31,6 +31,9 @@ class Redis:
     def info(self, section=None):
         return {"redis_version": "7.4.0", "used_memory": 10, "connected_clients": 1, "instantaneous_ops_per_sec": 5, "used_cpu_sys": 1.0, "used_cpu_user": 2.0}
 
+    def dbsize(self):
+        return 3
+
 
 def test_the_environment_records_versions_and_the_lock():
     found = environment.record("0.1.0", Target(Redis()), set(), True)

@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from app.main import REDIS_POOL
 from orchestrator.probe import Callers, Prober, policy_parts, scenario_parts
 
 LIMIT = 3
@@ -16,15 +17,11 @@ CHECK_LOCKS = {
     "random-lockout": {"min": 2, "max": 4},
     "escalating-lockout": {"base": 2, "max": 8},
 }
-LATER = {
-    "exactly-limit-allowed-per-burst",
-    "latency-flat",
-    "memory-flat",
-    "keys-expire",
-    "allowed-during-outage",
-    "unavailable-during-outage",
-    "recovers-without-restart",
-}
+LATER = set()
+LATENCY_GROWTH = 1.5
+LATENCY_SLACK_US = 1000
+MEMORY_GROWTH = 1.2
+HANG_SHARE = 0.01
 SOCKET_ERRORS = ("connect", "read", "write", "timeout")
 WINDOW_SECONDS = {"minute": 60, "hour": 3600, "day": 86400}
 _SHORT_IDENTITY = re.compile(r"^[a-z]\[.+\]$")
@@ -85,6 +82,7 @@ class Session :
             "prefix": "bench-check",
             "phase": scenario["phases"][0],
             "socket_timeout": None,
+            "redis_pool": REDIS_POOL if self.storage != "memory" else None,
         }
         path = self.directory / f"spec-{self._apps}.json"
         path.write_text(json.dumps(spec, indent=2))
@@ -390,6 +388,114 @@ def after_budget_shared_count(context : dict) :
     return _same(expected, scopes)
 
 
+def after_exactly_limit_allowed_per_burst(context : dict) :
+    shape = context["run"].scenario["burst"]
+    bursts = json.loads((context["directory"] / "limited" / "bursts.json").read_text())
+    seen = [burst["statuses"] for burst in bursts]
+    expected = [{"200": shape["limit"], "429": shape["size"] - shape["limit"]}] * shape["repeat"]
+    return expected == seen, f"{shape['repeat']} bursts of {shape['size']}, each with exactly {shape['limit']} allowed and the rest rejected", json.dumps(seen)
+
+
+def _segments(context : dict) -> list[dict] :
+    run = context["run"]
+    return [json.loads((context["directory"] / "limited" / f"run{index}.json").read_text()) for index in range(1, run.soak_segments + 1)]
+
+
+def _middle(values : list[float]) -> float :
+    ordered = sorted(values)
+    return ordered[len(ordered) // 2]
+
+
+def _early_and_late(values : list[float]) -> tuple[float, float] :
+    early = values[1:4] if len(values) > 4 else values[:1]
+    return _middle(early), _middle(values[-3:])
+
+
+def after_latency_flat(context : dict) :
+    p99 = [segment["latency"]["p99_us"] for segment in _segments(context)]
+    early, late = _early_and_late(p99)
+    bound = early * LATENCY_GROWTH + LATENCY_SLACK_US
+    return late <= bound, f"the p99 of the last segments at most {LATENCY_GROWTH} x the early one + {LATENCY_SLACK_US / 1000:.0f} ms ({bound / 1000:.2f} ms)", f"early {early / 1000:.2f} ms, late {late / 1000:.2f} ms; per segment {[round(value / 1000, 2) for value in p99]}"
+
+
+def _segment_ends(context : dict, name : str, field : str) -> list[float] :
+    ends = []
+    for index in range(1, context["run"].soak_segments + 1) :
+        samples = [sample for sample in json.loads((context["directory"] / "limited" / f"stats{index}.json").read_text())["samples"] if name in sample]
+        if samples :
+            ends.append(samples[-1][name][field])
+    return ends
+
+
+def after_memory_flat(context : dict) :
+    run = context["run"]
+    measured = {"app": _segment_ends(context, "app", "rss_kb")}
+    if run.storage != "memory" :
+        measured["redis"] = _segment_ends(context, "redis", "used_memory")
+    growth = {}
+    for name, values in measured.items() :
+        if len(values) < 2 :
+            raise AssertionError(f"too few {name} memory samples: {values}")
+        start = values[1] if len(values) > 2 else values[0]
+        growth[name] = round(values[-1] / start, 3)
+    seen = f"growth from the end of segment 2 to the end: {growth}"
+    if run.storage == "memory" :
+        return "INFO", "reported only: in-memory storage removes an entry only when its key is used again, so distinct callers make it grow", seen
+    return all(value <= MEMORY_GROWTH for value in growth.values()), f"at most {MEMORY_GROWTH} x for the app and for Redis", seen
+
+
+def after_keys_expire(context : dict) :
+    if context["run"].storage == "memory" :
+        raise Skip("in-memory storage has no keys to inspect from outside the app")
+    found = json.loads((context["directory"] / "soak.json").read_text())
+    keys = _segment_ends(context, "redis", "keys")
+    start = keys[1] if len(keys) > 2 else keys[0]
+    steady = keys[-1] <= start * MEMORY_GROWTH
+    seen = f"keys at the end of each segment {keys}; {found['keys_at_end']} at the end, {found['keys_after_expiry']} after {found['waited_seconds']} s"
+    return steady and found["keys_after_expiry"] == 0, f"a steady key count (at most {MEMORY_GROWTH} x), and none left {found['waited_seconds']} s after the load", seen
+
+
+def _segment(context : dict, name : str) -> dict :
+    return json.loads((context["directory"] / "limited" / f"{name}.json").read_text())
+
+
+def _answered(result : dict) -> int :
+    return sum(result["statuses"].values())
+
+
+def _hangs(run) -> bool :
+    return run.outage == "freeze" and run.socket_timeout is None
+
+
+def _during(context : dict, status : str, behaviour : str) :
+    run = context["run"]
+    before, during = _segment(context, "before"), _segment(context, "during")
+    answered = _answered(during)
+    seen = f"{answered} answered ({during['statuses']}), errors {during['errors']}; {_answered(before)} answered before"
+    if _hangs(run) :
+        return answered <= _answered(before) * HANG_SHARE, f"with no socket timeout, requests wait for the frozen Redis: at most {HANG_SHARE:.0%} as many answers as before", seen
+    clean = all(during["errors"][name] == 0 for name in SOCKET_ERRORS)
+    return answered > 0 and during["statuses"][status] == answered and clean, f"every request answered {status} ({behaviour}), with no socket errors", seen
+
+
+def after_allowed_during_outage(context : dict) :
+    return _during(context, "200", "FAIL_OPEN")
+
+
+def after_unavailable_during_outage(context : dict) :
+    return _during(context, "503", "FAIL_CLOSED")
+
+
+def after_recovers_without_restart(context : dict) :
+    after = _segment(context, "after")
+    found = json.loads((context["directory"] / "outage.json").read_text())
+    answered = _answered(after)
+    clean = all(after["errors"][name] == 0 for name in SOCKET_ERRORS)
+    passed = answered > 0 and after["statuses"]["200"] == answered and clean and found["app_pid_before"] == found["app_pid_after"] and found["keys_after_recovery"] > 0
+    seen = f"after: {after['statuses']}, errors {after['errors']}; app process {found['app_pid_before']} -> {found['app_pid_after']}; {found['keys_after_recovery']} keys in Redis"
+    return passed, "after recovery every request is answered 200, by the same app process, and Redis holds keys again", seen
+
+
 AFTER = {
     "no-unexpected-errors": after_no_unexpected_errors,
     "all-allowed": after_all_allowed,
@@ -399,6 +505,13 @@ AFTER = {
     "short-key-form": after_short_key_form,
     "long-key-form": after_long_key_form,
     "budget-shared-count": after_budget_shared_count,
+    "exactly-limit-allowed-per-burst": after_exactly_limit_allowed_per_burst,
+    "latency-flat": after_latency_flat,
+    "memory-flat": after_memory_flat,
+    "keys-expire": after_keys_expire,
+    "allowed-during-outage": after_allowed_during_outage,
+    "unavailable-during-outage": after_unavailable_during_outage,
+    "recovers-without-restart": after_recovers_without_restart,
 }
 
 
@@ -409,6 +522,8 @@ def _evaluate(name : str, when : str, function, argument) -> CheckResult :
         return CheckResult(name, when, "SKIP", "", str(reason))
     except Exception as error :
         return CheckResult(name, when, "FAIL", "the check to complete", f"{type(error).__name__}: {error}")
+    if passed == "INFO" :
+        return CheckResult(name, when, "INFO", expected, seen)
     return CheckResult(name, when, "PASS" if passed else "FAIL", expected, seen)
 
 

@@ -50,7 +50,7 @@ class Sampler :
         if self.uses_redis :
             try :
                 info = self._redis.info()
-                sample["redis"] = {field: info[field] for field in REDIS_FIELDS} | {"cpu_seconds": info["used_cpu_sys"] + info["used_cpu_user"]}
+                sample["redis"] = {field: info[field] for field in REDIS_FIELDS} | {"cpu_seconds": info["used_cpu_sys"] + info["used_cpu_user"], "keys": self._redis.dbsize()}
             except Exception as error :
                 sample["redis_error"] = f"{type(error).__name__}: {error}"
         return sample

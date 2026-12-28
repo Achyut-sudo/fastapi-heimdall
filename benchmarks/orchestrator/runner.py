@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import resource
 import subprocess
 import sys
 import time
@@ -8,16 +9,16 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from app.main import REDIS_POOL
 from loadgen import settings
-from orchestrator import checks, environment
+from orchestrator import burst, checks, environment
 from orchestrator.collect import Sampler
-from orchestrator.matrix import Options, Run
+from orchestrator.matrix import EXPIRY_WAIT_SECONDS, RECOVERY_SECONDS, SOAK_SEGMENT_SECONDS, Options, Run
+from orchestrator.probe import Callers, scenario_parts
 
-LATER_STEP = {
-    "burst": "bursts are run by the exactness runner, not built yet",
-    "duration_minutes": "the soak is run by the stability runner, not built yet",
-    "socket_timeouts": "outages are run by the stability runner, not built yet",
-}
+RATE_CONNECTIONS = 200
+BURST_PAUSE_SECONDS = 0.5
+OUTAGE_SEGMENTS = ("before", "during", "recovery", "after")
 
 
 @dataclass(slots=True)
@@ -35,18 +36,25 @@ def _log(message : str) -> None :
 
 
 def _not_runnable(run : Run, target) -> str | None :
-    for key, reason in LATER_STEP.items() :
-        if key in run.scenario :
-            return reason
-    if run.load[0] == "rate" :
-        return "rate runs need the maximum throughput from load/concurrency/levels; built with the stability runner"
     reason = target.unavailable(run.storage)
     if reason :
         return reason
-    return target.tool_missing(run.scenario["tool"])
+    for tool in sorted(run.tools) :
+        reason = target.tool_missing(tool)
+        if reason :
+            return reason
+    return None
 
 
 def _expected_files(run : Run, options : Options) -> list[str] :
+    uses_redis = run.storage != "memory"
+    match run.kind :
+        case "burst" :
+            return ["limited/bursts.json"]
+        case "soak" :
+            return [f"limited/run{index}.json" for index in range(1, run.soak_segments + 1)] + (["soak.json"] if uses_redis else [])
+        case "outage" :
+            return [f"{name}/{segment}.json" for name in run.targets for segment in OUTAGE_SEGMENTS] + ["outage.json"]
     count = run.timing(options)["runs"]
     return [f"{name}/run{index}.json" for name in run.targets for index in range(1, count + 1)]
 
@@ -69,19 +77,22 @@ def run_spec(run : Run, target) -> dict :
         "prefix": prefix,
         "phase": run.phase,
         "socket_timeout": run.socket_timeout,
+        "redis_pool": REDIS_POOL if run.storage != "memory" else None,
     }
 
 
-def _load(target, run : Run, base_url : str, lua : Path, seconds : int, result : Path | None) -> dict | None :
+def _load(target, run : Run, base_url : str, lua : Path, seconds : int, result : Path | None, tool : str | None = None, connections : int | None = None, rate : float | None = None) -> dict | None :
     kind, value = run.load
-    command = target.load_command(run.scenario["tool"], base_url, int(value) if kind == "concurrency" else 50, seconds)
+    if connections is None :
+        connections = int(value) if kind == "concurrency" else RATE_CONNECTIONS
+    command = target.load_command(tool or run.scenario["tool"], base_url, connections, seconds, rate)
     env = {**os.environ, "BENCH_LUA_SETTINGS": str(lua)}
     if result is not None :
         env["BENCH_RESULT"] = str(result)
     if result is None :
         completed = subprocess.run(command, env=env, capture_output=True, text=True)
     else :
-        with Sampler(target, run.storage != "memory", result.with_name(result.name.replace("run", "stats", 1))) :
+        with Sampler(target, run.storage != "memory", result.with_name(result.name.replace("run", "stats", 1) if result.name.startswith("run") else f"stats-{result.name}")) :
             completed = subprocess.run(command, env=env, capture_output=True, text=True)
     if completed.returncode != 0 :
         raise RuntimeError(f"{command[0]} failed: {completed.stderr.strip()[-500:]}")
@@ -90,7 +101,100 @@ def _load(target, run : Run, base_url : str, lua : Path, seconds : int, result :
     return json.loads(result.read_text())
 
 
-def execute_run(run : Run, options : Options, target, directory : Path, session : str | None = None) -> None :
+def _describe(name : str, label : str, result : dict) -> None :
+    _log(f"    {name} {label}: {result['requests_per_second']:.0f} requests/s, p99 {result['latency']['p99_us'] / 1000:.2f} ms, statuses {result['statuses']}")
+
+
+def count_keys(target, prefix : str) -> int :
+    return sum(1 for _ in target.redis_client().scan_iter(match=f"{prefix}:*", count=1000))
+
+
+def maximum_throughput(context : dict) -> float :
+    run = context["run"]
+    path = context["calibration"] / run.name / run.storage / f"w{run.workers}.json"
+    if path.exists() :
+        found = json.loads(path.read_text())
+        if found.get("session") == context["session"] :
+            return found["requests_per_second"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lua = settings.write_settings(context["directory"] / "calibration.lua", run.scenario, "limited", context["tokens"])
+    _load(context["target"], run, context["base_url"], lua, 10, None, tool="wrk", connections=RATE_CONNECTIONS)
+    measured = _load(context["target"], run, context["base_url"], lua, 20, context["directory"] / "calibration.json", tool="wrk", connections=RATE_CONNECTIONS)
+    path.write_text(json.dumps({"session": context["session"], "requests_per_second": measured["requests_per_second"], "connections": RATE_CONNECTIONS}, indent=2))
+    _log(f"    maximum throughput: {measured['requests_per_second']:.0f} requests/s")
+    return measured["requests_per_second"]
+
+
+def _steady(context : dict) -> None :
+    run, timing, directory = context["run"], context["timing"], context["directory"]
+    rate = run.load[1] * maximum_throughput(context) if run.kind == "rate" else None
+    for name in run.targets :
+        lua = settings.write_settings(directory / f"{name}.lua", run.scenario, name, context["tokens"])
+        (directory / name).mkdir(exist_ok=True)
+        if timing["warmup_seconds"] > 0 :
+            _load(context["target"], run, context["base_url"], lua, timing["warmup_seconds"], None, rate=rate)
+        for index in range(1, timing["runs"] + 1) :
+            _describe(name, f"run {index}", _load(context["target"], run, context["base_url"], lua, timing["run_seconds"], directory / name / f"run{index}.json", rate=rate))
+
+
+def _soak(context : dict) -> None :
+    run, timing, directory, target = context["run"], context["timing"], context["directory"], context["target"]
+    rate = run.load[1] * maximum_throughput(context)
+    lua = settings.write_settings(directory / "limited.lua", run.scenario, "limited", context["tokens"])
+    (directory / "limited").mkdir(exist_ok=True)
+    if timing["warmup_seconds"] > 0 :
+        _load(target, run, context["base_url"], lua, timing["warmup_seconds"], None, rate=rate)
+    for index in range(1, run.soak_segments + 1) :
+        _describe("limited", f"segment {index}/{run.soak_segments}", _load(target, run, context["base_url"], lua, SOAK_SEGMENT_SECONDS, directory / "limited" / f"run{index}.json", rate=rate))
+    if run.storage != "memory" :
+        at_end = count_keys(target, context["prefix"])
+        _log(f"    {at_end} keys at the end; waiting {EXPIRY_WAIT_SECONDS} s for them to expire")
+        time.sleep(EXPIRY_WAIT_SECONDS)
+        after = count_keys(target, context["prefix"])
+        (directory / "soak.json").write_text(json.dumps({"keys_at_end": at_end, "keys_after_expiry": after, "waited_seconds": EXPIRY_WAIT_SECONDS}, indent=2))
+
+
+def _outage(context : dict) -> None :
+    run, timing, directory, target = context["run"], context["timing"], context["directory"], context["target"]
+    pid_before = target.app_pid()
+    keys_after_recovery = None
+    for name in run.targets :
+        lua = settings.write_settings(directory / f"{name}.lua", run.scenario, name, context["tokens"])
+        (directory / name).mkdir(exist_ok=True)
+        if timing["warmup_seconds"] > 0 :
+            _load(target, run, context["base_url"], lua, timing["warmup_seconds"], None)
+        _describe(name, "before", _load(target, run, context["base_url"], lua, timing["run_seconds"], directory / name / "before.json"))
+        target.break_redis(run.outage)
+        try :
+            _describe(name, f"during ({run.outage})", _load(target, run, context["base_url"], lua, timing["run_seconds"], directory / name / "during.json"))
+        finally :
+            target.restore_redis(run.outage)
+        _describe(name, "recovery", _load(target, run, context["base_url"], lua, RECOVERY_SECONDS, directory / name / "recovery.json"))
+        _describe(name, "after", _load(target, run, context["base_url"], lua, timing["run_seconds"], directory / name / "after.json"))
+        if name == "limited" :
+            keys_after_recovery = count_keys(target, context["prefix"])
+    found = {"app_pid_before": pid_before, "app_pid_after": target.app_pid(), "keys_after_recovery": keys_after_recovery}
+    (directory / "outage.json").write_text(json.dumps(found, indent=2))
+
+
+def _bursts(context : dict) -> None :
+    run, directory = context["run"], context["directory"]
+    shape = run.scenario["burst"]
+    callers = Callers(run.scenario)
+    (directory / "limited").mkdir(exist_ok=True)
+    bursts = []
+    for index in range(1, shape["repeat"] + 1) :
+        found = burst.fire(context["base_url"], run.scenario, callers.fresh(scenario_parts(run.scenario)), shape["size"])
+        bursts.append(found)
+        _log(f"    burst {index}/{shape['repeat']}: {found['statuses']} (sent within {found['send_spread_ms']} ms)")
+        time.sleep(BURST_PAUSE_SECONDS)
+    (directory / "limited" / "bursts.json").write_text(json.dumps(bursts, indent=2))
+
+
+BODIES = {"steady": _steady, "rate": _steady, "soak": _soak, "outage": _outage, "burst": _bursts}
+
+
+def execute_run(run : Run, options : Options, target, directory : Path, session : str | None = None, calibration : Path | None = None) -> None :
     directory.mkdir(parents=True, exist_ok=True)
     timing = run.timing(options)
     spec = run_spec(run, target)
@@ -99,11 +203,14 @@ def execute_run(run : Run, options : Options, target, directory : Path, session 
     meta = {
         "name": run.name,
         "path": run.path,
+        "kind": run.kind,
         "target": target.name,
         "storage": run.storage,
         "workers": run.workers,
         "load": list(run.load),
         "phase": run.phase,
+        "socket_timeout": run.socket_timeout,
+        "outage": run.outage,
         "session": session,
         "timing": timing,
         "started": datetime.now(timezone.utc).isoformat(),
@@ -114,22 +221,19 @@ def execute_run(run : Run, options : Options, target, directory : Path, session 
         target.flush_redis()
     tokens = settings.write_tokens(directory / "tokens.txt") if settings.needs_tokens(run.scenario) else None
     base_url = target.start_app(spec_path, run.workers)
+    context = {
+        "run": run, "options": options, "directory": directory, "prefix": spec["prefix"], "redis": target.redis_client,
+        "target": target, "timing": timing, "tokens": tokens, "base_url": base_url, "session": session,
+        "calibration": calibration or directory / "calibration",
+    }
     try :
         target.health(base_url, {"scenario": run.name, "phase": run.phase, "storage": run.storage})
-        for name in run.targets :
-            lua = settings.write_settings(directory / f"{name}.lua", run.scenario, name, tokens)
-            (directory / name).mkdir(exist_ok=True)
-            if timing["warmup_seconds"] > 0 :
-                _load(target, run, base_url, lua, timing["warmup_seconds"], None)
-            for index in range(1, timing["runs"] + 1) :
-                result = _load(target, run, base_url, lua, timing["run_seconds"], directory / name / f"run{index}.json")
-                _log(f"    {name} run {index}: {result['requests_per_second']:.0f} requests/s, p99 {result['latency']['p99_us'] / 1000:.2f} ms, statuses {result['statuses']}")
+        BODIES[run.kind](context)
     finally :
         target.stop_app()
-    context = {"run": run, "options": options, "directory": directory, "prefix": spec["prefix"], "redis": target.redis_client}
     results = checks.run_after(context)
     for result in results :
-        _log(f"    check {result.check}: {result.status}" + (f" (expected {result.expected}; seen {result.seen})" if result.status == "FAIL" else ""))
+        _log(f"    check {result.check}: {result.status}" + (f" (expected {result.expected}; seen {result.seen})" if result.status in ("FAIL", "INFO") else ""))
     meta["checks"] = "FAIL" if checks.failed(results) else "PASS"
     meta["status"] = "complete"
     meta["finished"] = datetime.now(timezone.utc).isoformat()
@@ -154,7 +258,7 @@ def prepare(runnable : list[Run], target, session_directory : Path, outcome : Ou
     uses_redis = any(run.storage != "memory" for run in runnable)
     session_directory.mkdir(parents=True, exist_ok=True)
     _log("layer 1: the environment")
-    found = environment.record(library_version, target, {run.scenario["tool"] for run in runnable}, uses_redis)
+    found = environment.record(library_version, target, set().union(*(run.tools for run in runnable)), uses_redis)
     (session_directory / "environment.json").write_text(json.dumps(found, indent=2))
     _log(f"  fastapi-heimdall {found['packages']['fastapi-heimdall']} from {found['library_location']}; Python {found['python']}; Redis {(found['redis'] or {}).get('version', 'not used')}")
     if found["problems"] :
@@ -170,7 +274,15 @@ def prepare(runnable : list[Run], target, session_directory : Path, outcome : Ou
     return True
 
 
+def raise_open_file_limit(wanted : int = 65536) -> None :
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    limit = wanted if hard == resource.RLIM_INFINITY else min(wanted, hard)
+    if soft != resource.RLIM_INFINITY and soft < limit :
+        resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+
+
 def execute(runs : list[Run], options : Options, target, results : Path, verify_only : bool = False) -> Outcome :
+    raise_open_file_limit()
     outcome = Outcome()
     runnable = []
     for run in runs :
@@ -202,7 +314,7 @@ def execute(runs : list[Run], options : Options, target, results : Path, verify_
             _log(f"[{number}/{len(runnable)}] {run.path}")
             started = time.monotonic()
             try :
-                execute_run(run, options, target, directory, session)
+                execute_run(run, options, target, directory, session, results / "calibration")
             except Exception as error :
                 outcome.failed.append((run.path, f"{type(error).__name__}: {error}"))
                 _log(f"    FAILED: {type(error).__name__}: {error}")

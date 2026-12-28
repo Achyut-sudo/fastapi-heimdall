@@ -357,6 +357,7 @@
       "concurrency": [50],
       "socket_timeouts": [0.5, null],
       "outages": {"redis": ["stop", "freeze"], "memorystore": ["failover"]},
+      "targets": ["limited"],
       "checks": ["allowed-during-outage", "recovers-without-restart"]
     },
     "stability/outage/fail-closed": {
@@ -369,6 +370,7 @@
       "concurrency": [50],
       "socket_timeouts": [0.5, null],
       "outages": {"redis": ["stop", "freeze"], "memorystore": ["failover"]},
+      "targets": ["limited"],
       "checks": ["unavailable-during-outage", "recovers-without-restart"]
     }
   }
