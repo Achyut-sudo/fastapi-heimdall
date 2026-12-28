@@ -4,7 +4,7 @@ Status: **approved**. Nothing here has been run yet.
 
 ## Goal
 
-Publish numbers that anyone can trust and reproduce, answering five questions:
+Publish numbers that anyone can trust and reproduce, answering six questions:
 
 1. **Cost:** how much latency and throughput does the limiter cost per request, with
    `InMemoryStorage` and with `RedisStorage`, compared with the same endpoint without a
@@ -16,6 +16,8 @@ Publish numbers that anyone can trust and reproduce, answering five questions:
    flat?
 5. **Outages:** when Redis fails under load, how fast are requests answered
    (`FAIL_OPEN` / `FAIL_CLOSED`), and does the service recover by itself?
+6. **Behaviour:** does every feature still work exactly as documented, in the real setup
+   and under load? (See [Behaviour checks](#behaviour-checks).)
 
 ## What is benchmarked
 
@@ -110,6 +112,20 @@ Every scenario is compared with the same endpoint **without** a limiter, in the 
 | 13 | **Exemptions** | see [Configuration scenarios](#configuration-scenarios) | What does an `exempt` function cost? |
 | 14 | **Key format** | see [Configuration scenarios](#configuration-scenarios) | Does `long_keys=True` cost anything? |
 
+### Groups
+
+Each scenario belongs to exactly one group, by the question it answers. Groups are how a
+run is usually selected (see [Choosing what to run](#choosing-what-to-run)).
+
+| Group | Scenarios | Question |
+|---|---|---|
+| `cost` | 1, 2 | What does one check cost, allowed and rejected? |
+| `configuration` | 3, 4, 11, 12, 13, 14 | How does the app's setup change the cost? |
+| `features` | 5, 6 | What do the optional features cost? |
+| `load` | 7 | How does it behave under contention? |
+| `correctness` | 8 | Is the limit exact under load? |
+| `stability` | 9, 10 | Does it stay healthy over time, and through outages? |
+
 ### Configuration scenarios
 
 These measure how the **configuration** an app chooses changes the cost. Each variant is
@@ -185,6 +201,68 @@ function returning `False`.
 | 13 | Exemptions | yes | yes | no: decided in the app, before any storage call |
 | 14 | Key format | yes | yes | no: the keys are built in the app |
 
+## Behaviour checks
+
+A speed number only means something if the limiter behaved correctly while it was
+measured. Every scenario therefore has **expected results**, checked automatically:
+
+1. **Before the load:** a few precise requests with exact expected answers. For example:
+   scenario 1, every request is answered 200 and none 429; scenario 2, exactly L are
+   allowed, then 429, with `Retry-After` only where a lock may be reported; 3 and 4, every
+   policy and every identity source counts separately; 5, 401 counted, 200 refunded, and a
+   success resets the `reset_on_success` policy; 6, `remaining` counts down and `tightest`
+   is the right rule; 11, the lockout durations and the escalation steps, and nothing
+   counted during a lock; 12, endpoints on one budget share one count; 13, exempt requests
+   are never limited or counted; 14, the keys in Redis have the expected form and TTLs;
+   10, `FAIL_OPEN` answers 200 and `FAIL_CLOSED` 503 during the outage, and it recovers
+   without a restart.
+2. **After the load:** the results are checked too: no unexpected errors (5xx, timeouts),
+   the status codes add up to what the limits allow (exactly L per burst with Redis in
+   scenario 8), and, in the soak, keys expire with no build-up in Redis.
+
+A failed check marks the scenario **FAILED**, with what was expected and what was seen,
+and **its speed numbers are not published**. The report lists every check, PASS or FAIL.
+
+## Layers of a run
+
+A run executes these layers in order; each must pass before the next starts, so a
+problem is found early, before hours of load:
+
+| Layer | What | Stops the run if |
+|---|---|---|
+| **1. Environment** | the recorded versions; `fastapi-heimdall` is 0.1.0 from PyPI, imported from `site-packages`; every machine reaches the others | anything is wrong, missing or unreachable |
+| **2. The library's test suite** | the tests of tag `v0.1.0` (fetched from GitHub at run time, never copied into this branch), against the installed package, with our own Redis and, if selected, Memorystore; the same import check as `release.sh` | a test fails, or the tests import anything but the installed package |
+| **3. Behaviour checks** | each selected scenario's checks, without load | a check fails |
+| **4. Load tests** | the measurements, and the checks after the load | a check fails (that scenario is marked FAILED) |
+| **5. Stability and outages** | scenarios 9 and 10, with their checks | a check fails |
+
+Managed services can block some commands. If Memorystore blocks a command a library test
+needs (`SCRIPT FLUSH`, for example), layer 2 runs the full suite on our own Redis and, on
+Memorystore, every test except those, which the report lists by name.
+
+## Choosing what to run
+
+The orchestrator takes options, so a run does not have to be the whole matrix:
+
+| Option | Example | Default |
+|---|---|---|
+| `--scenarios` | `--scenarios 1,2,4a-4f,11` | all |
+| `--groups` | `--groups configuration,correctness` | all |
+| `--storages` | `--storages memory,redis,memorystore` | all |
+| `--workers` | `--workers 1,4` | per scenario, as above |
+| `--concurrency` | `--concurrency 1,50` | per scenario, as above |
+| `--runs`, `--duration` | `--runs 3 --duration 60` | 3 runs of 60 s |
+| `--verify-only` | runs layers 1-3 only (minutes instead of hours) | off |
+| `--dry-run` | lists what would run, and the expected time, without running anything | off |
+
+- A combination that cannot apply is **skipped with its reason** (for example, the
+  outage scenario on `InMemoryStorage`: it has no backend, so it cannot fail), never
+  silently.
+- **Memorystore is created only when it is selected:** Terraform has a setting to switch
+  it on or off.
+- Every result is stored under its full selection, so results never mix:
+  `results/0.1.0/<group>/<scenario><variant>/<storage>/w<workers>-c<concurrency>/run<n>.json`.
+
 ## Micro-benchmarks
 
 Separately from the load tests, `pytest-benchmark` measures the library's own work
@@ -229,6 +307,11 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
    run.
 4. **Memorystore is part of phase 1,** as a second, realistic Redis setup, for the
    scenarios marked in the matrix.
+5. **Scenarios are grouped by the question they answer** (six groups); storage, workers
+   and concurrency are separate options, and the orchestrator runs any selection.
+6. **Every scenario has behaviour checks,** before and after the load; a failed check
+   withholds that scenario's numbers. A run executes five layers in order, and the
+   library's own tests come from the release tag, not from a copy.
 
 ## Open questions
 
