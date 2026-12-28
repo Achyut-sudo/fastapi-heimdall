@@ -38,7 +38,7 @@ over **internal IP addresses**:
 |---|---|---|
 | `app` | uvicorn serving the benchmark app | `c3-standard-4` (4 vCPU, 16 GB) |
 | `redis` | Redis 7.4, installed natively (no Docker) | `c3-standard-4` |
-| `load` | the load generator (`oha`) and the metrics collection | `c3-standard-4` |
+| `load` | the load generators (`wrk` and `wrk2`) and the metrics collection | `c3-standard-4` |
 
 - Ubuntu 24.04 LTS on all three; Python 3.14 installed with `uv`.
 - Standard (not spot) VMs, so that none is stopped in the middle of a run.
@@ -52,7 +52,7 @@ over **internal IP addresses**:
   `cost/check/allowed` once more with TLS on (`memorystore-tls`). Terraform creates and deletes
   it with the VMs.
 - Every version is recorded with the results: the OS, kernel, Python, uvicorn, FastAPI,
-  Starlette, Pydantic, redis-py, the Redis server, `oha`, and the VM types and zone.
+  Starlette, Pydantic, redis-py, the Redis server, `wrk`, `wrk2`, and the VM types and zone.
 
 ## Method
 
@@ -63,8 +63,21 @@ over **internal IP addresses**:
   with no work in the endpoint, the limiter's cost is as visible as it can be. The
   results page also shows what that cost means next to realistic endpoint times (1, 10
   and 100 ms).
+- **Load generators: `wrk` and `wrk2`, driven by the same Lua scripts.** A Lua hook runs
+  for every request, so each request can carry its own client IP, header, cookie or token
+  (a tool that sends the same headers on every request could not simulate many callers).
+  - **`wrk`** keeps a **fixed number of requests in flight** (the concurrency levels): it
+    measures throughput and contention, for the `cost`, `configuration`, `features`,
+    `load` and `correctness` groups.
+  - **`wrk2`** sends requests at a **fixed rate**, and records each request's delay from
+    when it should have been sent, so slow moments are not under-counted (*coordinated
+    omission*: a fixed-concurrency tool sends fewer requests while the server stalls,
+    which makes p99 and p99.9 look better than users would see). It measures the soak,
+    and the tail latency near saturation.
+  - The Lua scripts write each run's results as JSON, for the report.
 - **Warm-up:** 30 seconds of load before each measurement, not recorded.
-- **Measurement:** 60 seconds per run, at a fixed concurrency; **3 runs per scenario**;
+- **Measurement:** 60 seconds per run, at a fixed concurrency (`wrk`) or a fixed rate
+  (`wrk2`), as the scenario says; **3 runs per scenario**;
   the median run is reported, with the spread.
 - **Metrics:** requests per second; latency at p50, p90, p99 and p99.9; error rate;
   status codes (200 vs 429); CPU of the `app` and `redis` VMs (for Memorystore, which has
@@ -87,8 +100,9 @@ over **internal IP addresses**:
     throughput and whether the limiter makes things worse under pressure.
 - **Identities are a separate setting from concurrency.** For the limiter, a "user" is an
   identity value (here, a client IP). Unless a scenario says otherwise, each request
-  carries a different simulated client IP from a large pool (a header set by the load
-  generator, trusted only from the `load` VM through uvicorn's proxy settings), so that
+  carries a different simulated client IP from a large pool (an `X-Forwarded-For` header
+  set by the load generator's Lua script, trusted only from the `load` VM through
+  uvicorn's proxy settings), so that
   no identity reaches its limit and the limit is not what is measured. Scenarios that
   need rejections (callers `one` in the catalogue) reuse the same identity on purpose.
 
@@ -184,9 +198,10 @@ exceeded and the action is applied, writing the lockout and strike keys).
 | `features/failure-counting/mixed` | `count=FAILURES`, `failure_statuses={401}`, `reset_on_success` on `IP \| header`; half 401, half 200 | memory, redis, memorystore | 1 | 1, 50 | many | 401 counted, 200 refunded, a success resets |
 | `features/rate-limit-info/without` | the reference endpoint | memory, redis | 1 | 1, 50 | many | (the reference) |
 | `features/rate-limit-info/with` | the same endpoint with a `RateLimitInfo \| None` parameter | memory, redis | 1 | 1, 50 | many | `remaining` counts down; `tightest` is the right rule |
-| `load/concurrency/levels` | the reference policy | memory, redis, memorystore | 1, 4 | 1, 10, 50, 200 | many | no unexpected errors at any level |
+| `load/concurrency/levels` | the reference policy; `wrk` | memory, redis, memorystore | 1, 4 | 1, 10, 50, 200 | many | no unexpected errors at any level |
+| `load/rate/near-saturation` | the reference policy; `wrk2` at 50 %, 80 % and 95 % of the maximum throughput that `load/concurrency/levels` measured for the same storage and workers | memory, redis, memorystore | 1, 4 | rate: 50 %, 80 %, 95 % of the maximum | many | no unexpected errors; p99 and p99.9 recorded without coordinated omission |
 | `correctness/exactness/bursts` | bursts of 1000 simultaneous requests against a limit of 100, repeated 20 times | memory, redis, memorystore | 1, 4 | 1000 (the burst) | one | exactly 100 allowed per burst with redis and memorystore, and with memory at 1 worker; memory at 4 workers is expected to allow more (each process counts on its own): measured and reported |
-| `stability/soak/steady` | 30-60 minutes at a steady rate, many distinct callers, short windows | memory, redis | 4 | 50 | many | latency and process memory flat (memory's lazy expiry measured); Redis keys expire, no build-up |
+| `stability/soak/steady` | 30-60 minutes at a steady rate, many distinct callers, short windows; `wrk2` | memory, redis | 4 | rate: 50 % of the maximum | many | latency and process memory flat (memory's lazy expiry measured); Redis keys expire, no build-up |
 | `stability/outage/fail-open` | `FAIL_OPEN`; redis: Redis stopped and restarted during the load; memorystore: a manual failover during the load; socket timeouts 0.5 s and the defaults | redis, memorystore | 4 | 50 | many | 200 during the outage; recovery without a restart |
 | `stability/outage/fail-closed` | the same with `FAIL_CLOSED` | redis, memorystore | 4 | 50 | many | 503 during the outage; recovery without a restart |
 
@@ -301,7 +316,8 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
 
 - `benchmarks/`: `bench.sh`, the scenario catalogue (`scenarios.json`), the Terraform
   setup and start-up scripts (`infra/`), the benchmark app (`app/`), the orchestrator and
-  the checks (`orchestrator/`), the report builder (`report/`), the micro-benchmarks
+  the checks (`orchestrator/`), the Lua scripts for `wrk` and `wrk2` (`loadgen/`), the
+  report builder (`report/`), the micro-benchmarks
   (`micro/`), and a `README.md` explaining how to reproduce everything.
 - `benchmarks/results/0.1.0/`: the raw results of every run, and the recorded versions.
 - A **Performance** page for the documentation site: the setup, the method, the
@@ -332,6 +348,12 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
 8. **One command, `bench.sh all`, runs everything,** and every step can run on its own;
    `down` always runs at the end, and the VMs also have a maximum lifetime, so they are
    deleted even if the laptop disconnects.
+9. **The load generators are `wrk` (fixed concurrency: throughput and contention) and
+   `wrk2` (fixed rate: the soak and tail latency, without coordinated omission), driven by
+   the same Lua scripts,** which vary the client IP, headers, cookies and tokens per
+   request. `oha` was dropped: it sends the same headers on every request, so it cannot
+   simulate many callers. Considered: `oha`, `wrk`, `wrk2`, `k6`, `vegeta`, `locust`,
+   `hey`.
 
 ## Open questions
 
