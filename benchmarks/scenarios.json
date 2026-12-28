@@ -1,0 +1,365 @@
+{
+  "library_version": "0.1.0",
+  "defaults": {
+    "endpoint": {"kind": "plain"},
+    "policies": [
+      {"name": "ip", "identity": [{"source": "ip"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+    ],
+    "limiter": {"long_keys": false, "exempt": null},
+    "count": {"mode": "all", "failure_statuses": [401, 403]},
+    "budget": null,
+    "storages": ["memory", "redis"],
+    "workers": [1],
+    "concurrency": [1, 50],
+    "callers": "many",
+    "tool": "wrk",
+    "phases": ["steady"],
+    "checks": ["no-unexpected-errors"]
+  },
+  "scenarios": {
+    "cost/check/allowed": {
+      "description": "the reference policy, never reached",
+      "storages": ["memory", "redis", "memorystore", "memorystore-tls"],
+      "workers": [1, 4],
+      "checks": ["all-allowed", "no-unexpected-errors"]
+    },
+    "cost/check/rejected": {
+      "description": "a limit of 1 per minute, always exceeded",
+      "policies": [
+        {"name": "ip", "identity": [{"source": "ip"}], "rules": {"minute": 1}, "action": {"kind": "reject"}}
+      ],
+      "storages": ["memory", "redis", "memorystore"],
+      "callers": "one",
+      "checks": ["at-most-limit-allowed", "no-retry-after", "no-unexpected-errors"]
+    },
+
+    "configuration/policies-rules/1x1": {
+      "description": "1 policy, 1 rule (the reference)",
+      "checks": ["all-allowed", "no-unexpected-errors"]
+    },
+    "configuration/policies-rules/1x3": {
+      "description": "1 policy, 3 rules",
+      "policies": [
+        {"name": "ip", "identity": [{"source": "ip"}], "rules": {"minute": 1000000, "hour": 10000000, "day": 100000000}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["every-rule-counts", "no-unexpected-errors"]
+    },
+    "configuration/policies-rules/3x1": {
+      "description": "3 policies, 1 rule each",
+      "policies": [
+        {"name": "ip", "identity": [{"source": "ip"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}},
+        {"name": "a", "identity": [{"source": "header", "name": "x-bench-a"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}},
+        {"name": "b", "identity": [{"source": "header", "name": "x-bench-b"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["every-policy-counts", "no-unexpected-errors"]
+    },
+    "configuration/policies-rules/5x1": {
+      "description": "5 policies (the maximum), 1 rule each",
+      "policies": [
+        {"name": "ip", "identity": [{"source": "ip"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}},
+        {"name": "a", "identity": [{"source": "header", "name": "x-bench-a"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}},
+        {"name": "b", "identity": [{"source": "header", "name": "x-bench-b"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}},
+        {"name": "c", "identity": [{"source": "header", "name": "x-bench-c"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}},
+        {"name": "d", "identity": [{"source": "header", "name": "x-bench-d"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["every-policy-counts", "no-unexpected-errors"]
+    },
+    "configuration/policies-rules/5x3": {
+      "description": "5 policies, 3 rules each (the largest allowed)",
+      "policies": [
+        {"name": "ip", "identity": [{"source": "ip"}], "rules": {"minute": 1000000, "hour": 10000000, "day": 100000000}, "action": {"kind": "reject"}},
+        {"name": "a", "identity": [{"source": "header", "name": "x-bench-a"}], "rules": {"minute": 1000000, "hour": 10000000, "day": 100000000}, "action": {"kind": "reject"}},
+        {"name": "b", "identity": [{"source": "header", "name": "x-bench-b"}], "rules": {"minute": 1000000, "hour": 10000000, "day": 100000000}, "action": {"kind": "reject"}},
+        {"name": "c", "identity": [{"source": "header", "name": "x-bench-c"}], "rules": {"minute": 1000000, "hour": 10000000, "day": 100000000}, "action": {"kind": "reject"}},
+        {"name": "d", "identity": [{"source": "header", "name": "x-bench-d"}], "rules": {"minute": 1000000, "hour": 10000000, "day": 100000000}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["every-policy-counts", "every-rule-counts", "no-unexpected-errors"]
+    },
+
+    "configuration/identity-source/ip": {
+      "description": "IP (the reference)",
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+    "configuration/identity-source/header": {
+      "description": "a header",
+      "policies": [
+        {"name": "key", "identity": [{"source": "header", "name": "x-bench-key"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+    "configuration/identity-source/cookie": {
+      "description": "a cookie",
+      "policies": [
+        {"name": "session", "identity": [{"source": "cookie", "name": "bench_session"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+    "configuration/identity-source/authorization": {
+      "description": "Authorization: Bearer <token>",
+      "policies": [
+        {"name": "token", "identity": [{"source": "authorization", "scheme": "Bearer"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+    "configuration/identity-source/path": {
+      "description": "a path parameter",
+      "endpoint": {"kind": "path"},
+      "policies": [
+        {"name": "key", "identity": [{"source": "path", "name": "key"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+    "configuration/identity-source/query": {
+      "description": "a query parameter",
+      "endpoint": {"kind": "query"},
+      "policies": [
+        {"name": "key", "identity": [{"source": "query", "name": "key"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+    "configuration/identity-source/body-field": {
+      "description": "a field of the request body model",
+      "endpoint": {"kind": "body"},
+      "policies": [
+        {"name": "key", "identity": [{"source": "body-field", "name": "key"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+    "configuration/identity-source/dependency": {
+      "description": "an endpoint argument resolved by a dependency",
+      "endpoint": {"kind": "dependency"},
+      "policies": [
+        {"name": "key", "identity": [{"source": "dependency", "name": "key"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+
+    "configuration/identity-resolver/trivial": {
+      "description": "a custom resolver returning a header",
+      "policies": [
+        {"name": "device", "identity": [{"source": "resolver", "name": "device", "kind": "trivial"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+    "configuration/identity-resolver/realistic": {
+      "description": "a custom resolver verifying a signed token",
+      "policies": [
+        {"name": "token", "identity": [{"source": "resolver", "name": "signed", "kind": "realistic"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+
+    "configuration/identity-combination/1-part": {
+      "description": "IP",
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+    "configuration/identity-combination/2-parts": {
+      "description": "IP | header",
+      "policies": [
+        {"name": "combined", "identity": [{"source": "ip"}, {"source": "header", "name": "x-bench-a"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+    "configuration/identity-combination/3-parts": {
+      "description": "IP | header | cookie",
+      "policies": [
+        {"name": "combined", "identity": [{"source": "ip"}, {"source": "header", "name": "x-bench-a"}, {"source": "cookie", "name": "bench_session"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+    "configuration/identity-combination/5-parts": {
+      "description": "five parts (the maximum)",
+      "policies": [
+        {"name": "combined", "identity": [{"source": "ip"}, {"source": "header", "name": "x-bench-a"}, {"source": "header", "name": "x-bench-b"}, {"source": "header", "name": "x-bench-c"}, {"source": "cookie", "name": "bench_session"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+
+    "configuration/identity-value-size/10b": {
+      "description": "a header value of 10 bytes",
+      "policies": [
+        {"name": "key", "identity": [{"source": "header", "name": "x-bench-key"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "value_size": 10,
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+    "configuration/identity-value-size/200b": {
+      "description": "a header value of 200 bytes",
+      "policies": [
+        {"name": "key", "identity": [{"source": "header", "name": "x-bench-key"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "value_size": 200,
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+    "configuration/identity-value-size/4kb": {
+      "description": "a header value of 4 KB",
+      "policies": [
+        {"name": "key", "identity": [{"source": "header", "name": "x-bench-key"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "value_size": 4096,
+      "checks": ["separate-count-per-value", "no-unexpected-errors"]
+    },
+
+    "configuration/action/reject": {
+      "description": "Reject (the reference)",
+      "phases": ["idle", "triggered"],
+      "policies": [
+        {"name": "ip", "identity": [{"source": "ip"}], "rules": {"minute": 1000000}, "triggered_rules": {"minute": 1}, "action": {"kind": "reject"}}
+      ],
+      "checks": ["no-retry-after", "no-unexpected-errors"]
+    },
+    "configuration/action/lockout": {
+      "description": "Lockout",
+      "phases": ["idle", "triggered"],
+      "policies": [
+        {"name": "ip", "identity": [{"source": "ip"}], "rules": {"minute": 1000000}, "triggered_rules": {"minute": 1}, "action": {"kind": "lockout", "seconds": 120}}
+      ],
+      "checks": ["lock-lasts-its-duration", "nothing-counted-during-a-lock", "no-unexpected-errors"]
+    },
+    "configuration/action/random-lockout": {
+      "description": "RandomLockout",
+      "phases": ["idle", "triggered"],
+      "policies": [
+        {"name": "ip", "identity": [{"source": "ip"}], "rules": {"minute": 1000000}, "triggered_rules": {"minute": 1}, "action": {"kind": "random-lockout", "min": 60, "max": 120}}
+      ],
+      "checks": ["lock-within-its-bounds", "no-unexpected-errors"]
+    },
+    "configuration/action/escalating-lockout": {
+      "description": "EscalatingLockout",
+      "phases": ["idle", "triggered"],
+      "policies": [
+        {"name": "ip", "identity": [{"source": "ip"}], "rules": {"minute": 1000000}, "triggered_rules": {"minute": 1}, "action": {"kind": "escalating-lockout", "base": 2, "mode": "exponential", "factor": 2, "max": 16, "reset_after": 600}}
+      ],
+      "checks": ["escalation-steps", "no-unexpected-errors"]
+    },
+
+    "configuration/budget/endpoint-limit": {
+      "description": "the reference policy as a rate_limit",
+      "checks": ["all-allowed", "no-unexpected-errors"]
+    },
+    "configuration/budget/1-endpoint": {
+      "description": "the same policy as a Budget on 1 endpoint",
+      "budget": {"name": "bench", "endpoints": 1},
+      "checks": ["all-allowed", "no-unexpected-errors"]
+    },
+    "configuration/budget/5-endpoints": {
+      "description": "the same Budget on 5 endpoints",
+      "budget": {"name": "bench", "endpoints": 5},
+      "checks": ["budget-shared-count", "no-unexpected-errors"]
+    },
+
+    "configuration/exempt/none": {
+      "description": "no exempt function (the reference)",
+      "checks": ["all-allowed", "no-unexpected-errors"]
+    },
+    "configuration/exempt/sync-false": {
+      "description": "a sync exempt function returning False",
+      "limiter": {"exempt": "sync-false"},
+      "checks": ["all-allowed", "no-unexpected-errors"]
+    },
+    "configuration/exempt/sync-true": {
+      "description": "a sync exempt function returning True",
+      "limiter": {"exempt": "sync-true"},
+      "checks": ["exempt-never-limited", "no-unexpected-errors"]
+    },
+    "configuration/exempt/async-false": {
+      "description": "an async exempt function returning False",
+      "limiter": {"exempt": "async-false"},
+      "checks": ["all-allowed", "no-unexpected-errors"]
+    },
+
+    "configuration/key-format/short": {
+      "description": "long_keys=False (the default)",
+      "checks": ["short-key-form", "keys-have-ttls", "no-unexpected-errors"]
+    },
+    "configuration/key-format/long": {
+      "description": "long_keys=True",
+      "limiter": {"long_keys": true},
+      "checks": ["long-key-form", "keys-have-ttls", "no-unexpected-errors"]
+    },
+
+    "features/failure-counting/mixed": {
+      "description": "count=FAILURES with reset_on_success; half 401, half 200",
+      "endpoint": {"kind": "failure"},
+      "policies": [
+        {"name": "ip", "identity": [{"source": "ip"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}},
+        {"name": "ip-key", "identity": [{"source": "ip"}, {"source": "header", "name": "x-bench-key"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}, "reset_on_success": true}
+      ],
+      "count": {"mode": "failures", "failure_statuses": [401]},
+      "storages": ["memory", "redis", "memorystore"],
+      "checks": ["failures-counted", "successes-refunded", "success-resets", "no-unexpected-errors"]
+    },
+    "features/rate-limit-info/without": {
+      "description": "the reference endpoint",
+      "checks": ["all-allowed", "no-unexpected-errors"]
+    },
+    "features/rate-limit-info/with": {
+      "description": "the same endpoint with a RateLimitInfo | None parameter",
+      "endpoint": {"kind": "info"},
+      "checks": ["info-counts-down", "info-tightest-rule", "no-unexpected-errors"]
+    },
+
+    "load/concurrency/levels": {
+      "description": "the reference policy at increasing concurrency",
+      "storages": ["memory", "redis", "memorystore"],
+      "workers": [1, 4],
+      "concurrency": [1, 10, 50, 200],
+      "checks": ["no-unexpected-errors"]
+    },
+    "load/rate/near-saturation": {
+      "description": "wrk2 at 50, 80 and 95 percent of the maximum throughput",
+      "storages": ["memory", "redis", "memorystore"],
+      "workers": [1, 4],
+      "concurrency": [],
+      "rates": [0.5, 0.8, 0.95],
+      "tool": "wrk2",
+      "checks": ["no-unexpected-errors"]
+    },
+    "correctness/exactness/bursts": {
+      "description": "bursts of 1000 simultaneous requests against a limit of 100, repeated 20 times",
+      "policies": [
+        {"name": "ip", "identity": [{"source": "ip"}], "rules": {"minute": 100}, "action": {"kind": "reject"}}
+      ],
+      "storages": ["memory", "redis", "memorystore"],
+      "workers": [1, 4],
+      "concurrency": [1000],
+      "callers": "one",
+      "burst": {"size": 1000, "limit": 100, "repeat": 20},
+      "checks": ["exactly-limit-allowed-per-burst"]
+    },
+    "stability/soak/steady": {
+      "description": "30-60 minutes at a steady rate, many distinct callers, short windows",
+      "policies": [
+        {"name": "ip", "identity": [{"source": "ip"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}}
+      ],
+      "workers": [4],
+      "concurrency": [],
+      "rates": [0.5],
+      "tool": "wrk2",
+      "duration_minutes": 45,
+      "checks": ["latency-flat", "memory-flat", "keys-expire", "no-unexpected-errors"]
+    },
+    "stability/outage/fail-open": {
+      "description": "FAIL_OPEN while Redis is stopped (redis) or fails over (memorystore)",
+      "policies": [
+        {"name": "ip", "identity": [{"source": "ip"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}, "on_cache_failure": "fail_open"}
+      ],
+      "storages": ["redis", "memorystore"],
+      "workers": [4],
+      "concurrency": [50],
+      "socket_timeouts": [0.5, null],
+      "checks": ["allowed-during-outage", "recovers-without-restart"]
+    },
+    "stability/outage/fail-closed": {
+      "description": "FAIL_CLOSED while Redis is stopped (redis) or fails over (memorystore)",
+      "policies": [
+        {"name": "ip", "identity": [{"source": "ip"}], "rules": {"minute": 1000000}, "action": {"kind": "reject"}, "on_cache_failure": "fail_closed"}
+      ],
+      "storages": ["redis", "memorystore"],
+      "workers": [4],
+      "concurrency": [50],
+      "socket_timeouts": [0.5, null],
+      "checks": ["unavailable-during-outage", "recovers-without-restart"]
+    }
+  }
+}

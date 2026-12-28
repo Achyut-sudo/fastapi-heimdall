@@ -1,0 +1,22 @@
+[project]
+name = "fastapi-heimdall-benchmarks"
+version = "0.1.0"
+description = "Benchmarks and behaviour checks for the released fastapi-heimdall package"
+requires-python = ">=3.14"
+dependencies = [
+    "fastapi-heimdall==0.1.0",
+    "uvicorn[standard]>=0.30",
+    "httpx>=0.27",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
