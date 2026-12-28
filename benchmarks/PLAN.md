@@ -234,9 +234,16 @@ exceeded and the action is applied, writing the lockout and strike keys).
 A speed number only means something if the limiter behaved correctly while it was
 measured. The **Checks** column of the catalogue is checked automatically, twice:
 
-1. **Before the load:** a few precise requests with exact expected answers.
-2. **After the load:** the results too: no unexpected errors (5xx, timeouts), the status
-   codes add up to what the limits allow, and, in the soak, keys expire with no build-up.
+1. **Before the load:** a few precise requests with exact expected answers, sent through
+   the real app under uvicorn to a **check copy** of the scenario: the same policies,
+   identities and actions, with every limit set to 3 and every lock to a few seconds, so
+   a limit is reached in a few requests and a lock is over in seconds. The library runs
+   the same code whatever the numbers are, so the behaviour checked is the behaviour
+   measured. Memory and Redis are checked the same way, through the HTTP answers only.
+2. **After the load:** the results of the real run: no unexpected errors (5xx, timeouts),
+   the status codes add up to what the limits allow and, on Redis, the storage itself:
+   keys have TTLs, the short or long key form, the budget's single shared count and, in
+   the soak, keys expire with no build-up.
 
 A failed check marks the scenario **FAILED**, with what was expected and what was seen,
 and **its speed numbers are not published**. The report lists every check, PASS or FAIL.
@@ -398,6 +405,20 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
     30 seconds; every other group: 30 seconds and 3 runs of 60 seconds), which brings the
     full run from about 32 hours to about 22; **a full run is split into sessions by
     group,** merged by the report, with the same versions required in every session.
+
+11. **Checks before the load use a check copy of each scenario** (limits of 3, locks of
+    a few seconds) and only the HTTP answers; **checks after the load use the real run:**
+    its status-code counts and, on Redis, its keys. Considered: probing the benchmark
+    configuration itself and reading counters from Redis (memory could not be checked,
+    and lock checks would wait minutes), and the check copy alone (the storage checks
+    would not see the measured run).
+12. **Lock checks read the lock from `Retry-After`,** the interface callers see: while a
+    caller is locked, `Retry-After` counts down, and when the lock ends the next request
+    starts a new lock (the shortest window is a minute, so the limit is still exceeded)
+    and `Retry-After` jumps back up; the checks time that jump, with a 0.3-second
+    tolerance. `nothing-counted-during-a-lock` waits just over the minute and expects the
+    caller to be allowed again. Considered: reading the lock and the counters from Redis
+    (exact, but Redis only, and tied to the library's internal key layout).
 
 ## Open questions
 

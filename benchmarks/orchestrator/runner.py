@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from loadgen import settings
+from orchestrator import checks
 from orchestrator.matrix import TARGETS, Options, Run
 
 LATER_STEP = {
@@ -24,6 +25,7 @@ class Outcome:
     resumed : list[str] = field(default_factory=list)
     skipped : list[tuple[str, str]] = field(default_factory=list)
     failed : list[tuple[str, str]] = field(default_factory=list)
+    checks_failed : list[tuple[str, str]] = field(default_factory=list)
 
 
 def _log(message : str) -> None :
@@ -53,7 +55,7 @@ def is_complete(directory : Path, run : Run, options : Options) -> bool :
         return False
     if json.loads(meta.read_text()).get("status") != "complete" :
         return False
-    return all((directory / name).exists() for name in _expected_files(run, options))
+    return all((directory / name).exists() for name in _expected_files(run, options) + ["checks.json"])
 
 
 def run_spec(run : Run, target) -> dict :
@@ -117,12 +119,30 @@ def execute_run(run : Run, options : Options, target, directory : Path) -> None 
                 _log(f"    {name} run {index}: {result['requests_per_second']:.0f} requests/s, p99 {result['latency']['p99_us'] / 1000:.2f} ms, statuses {result['statuses']}")
     finally :
         target.stop_app()
+    context = {"run": run, "options": options, "directory": directory, "prefix": spec["prefix"], "redis": target.redis_client}
+    results = checks.run_after(context)
+    for result in results :
+        _log(f"    check {result.check}: {result.status}" + (f" (expected {result.expected}; seen {result.seen})" if result.status == "FAIL" else ""))
+    meta["checks"] = "FAIL" if checks.failed(results) else "PASS"
     meta["status"] = "complete"
     meta["finished"] = datetime.now(timezone.utc).isoformat()
     (directory / "meta.json").write_text(json.dumps(meta, indent=2))
 
 
-def execute(runs : list[Run], options : Options, target, results : Path) -> Outcome :
+def verify(runnable : list[Run], target, results : Path, outcome : Outcome) -> bool :
+    pairs = list(dict.fromkeys((run.name, run.storage) for run in runnable))
+    scenarios = {run.name: run.scenario for run in runnable}
+    _log(f"layer 3: behaviour checks for {len(pairs)} scenario and storage pairs")
+    for name, storage in pairs :
+        found = checks.run_before(target, scenarios[name], storage, results / "checks" / name / storage)
+        for result in found :
+            _log(f"  {name} on {storage}: {result.check}: {result.status}" + (f" (expected {result.expected}; seen {result.seen})" if result.status != "PASS" else ""))
+        for result in checks.failed(found) :
+            outcome.checks_failed.append((f"{name}/{storage}", f"{result.check}: expected {result.expected}; seen {result.seen}"))
+    return not outcome.checks_failed
+
+
+def execute(runs : list[Run], options : Options, target, results : Path, verify_only : bool = False) -> Outcome :
     outcome = Outcome()
     runnable = []
     for run in runs :
@@ -134,6 +154,11 @@ def execute(runs : list[Run], options : Options, target, results : Path) -> Outc
     if any(run.storage != "memory" for run in runnable) :
         target.start_redis()
     try :
+        if not verify(runnable, target, results, outcome) :
+            _log("layer 3 failed: no load tests are run")
+            return outcome
+        if verify_only :
+            return outcome
         for number, run in enumerate(runnable, 1) :
             directory = results / run.path
             if is_complete(directory, run, options) :
@@ -149,6 +174,8 @@ def execute(runs : list[Run], options : Options, target, results : Path) -> Outc
                 _log(f"    FAILED: {type(error).__name__}: {error}")
                 continue
             outcome.completed.append(run.path)
+            if json.loads((directory / "meta.json").read_text())["checks"] == "FAIL" :
+                outcome.checks_failed.append((run.path, "a check after the load failed; see checks.json"))
             _log(f"    done in {time.monotonic() - started:.0f} s")
     finally :
         target.close()
@@ -158,15 +185,16 @@ def execute(runs : list[Run], options : Options, target, results : Path) -> Outc
 def summary(outcome : Outcome) -> str :
     lines = [
         f"{len(outcome.completed)} completed, {len(outcome.resumed)} already complete, "
-        f"{len(outcome.skipped)} skipped, {len(outcome.failed)} failed"
+        f"{len(outcome.skipped)} skipped, {len(outcome.failed)} failed, {len(outcome.checks_failed)} with failed checks"
     ]
     lines += [f"  skipped {path}: {reason}" for path, reason in outcome.skipped]
     lines += [f"  FAILED {path}: {reason}" for path, reason in outcome.failed]
+    lines += [f"  CHECK FAILED {path}: {reason}" for path, reason in outcome.checks_failed]
     return "\n".join(lines)
 
 
 def exit_code(outcome : Outcome) -> int :
-    return 1 if outcome.failed else 0
+    return 1 if outcome.failed or outcome.checks_failed else 0
 
 
 def print_summary(outcome : Outcome) -> None :

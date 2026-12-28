@@ -56,6 +56,10 @@ class LocalTarget :
     def redis_url(self) -> str :
         return f"redis://127.0.0.1:{REDIS_PORT}/0"
 
+    def redis_client(self) :
+        import redis
+        return redis.Redis.from_url(self.redis_url())
+
     def start_redis(self) -> None :
         running = _docker("ps", "--filter", f"name=^{REDIS_CONTAINER}$", "--format", "{{.Names}}").stdout.strip()
         if running != REDIS_CONTAINER :

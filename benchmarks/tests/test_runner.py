@@ -3,7 +3,7 @@ import json
 import pytest
 
 import catalogue
-from orchestrator import runner
+from orchestrator import checks, runner
 from orchestrator.matrix import Options, expand
 
 SCENARIOS = catalogue.load()
@@ -24,6 +24,9 @@ class FakeTarget:
 
     def redis_url(self):
         return "redis://fake"
+
+    def redis_client(self):
+        raise AssertionError("no Redis in the fake target")
 
     def start_redis(self):
         self.events.append("start_redis")
@@ -46,6 +49,15 @@ class FakeTarget:
 
     def close(self):
         self.events.append("close")
+
+
+@pytest.fixture(autouse=True)
+def no_checks(monkeypatch):
+    def after(context):
+        (context["directory"] / "checks.json").write_text("[]")
+        return []
+    monkeypatch.setattr(checks, "run_before", lambda target, scenario, storage, directory: [])
+    monkeypatch.setattr(checks, "run_after", after)
 
 
 @pytest.fixture
@@ -148,3 +160,45 @@ def test_the_cli_needs_a_target(capsys):
     from orchestrator import __main__ as cli
     assert cli.main(["--scenarios", "cost/check/allowed"]) == 2
     assert "choose where to run with --target local" in capsys.readouterr().err
+
+
+def _result(name, status):
+    return checks.CheckResult(name, "before", status, "expected", "seen")
+
+
+def test_a_failed_check_before_the_load_stops_the_session(tmp_path, fake_load, monkeypatch):
+    monkeypatch.setattr(checks, "run_before", lambda target, scenario, storage, directory: [_result("all-allowed", "FAIL")])
+    runs = _runs(scenarios=("cost/check/allowed",), storages=("memory",), workers=(1,), concurrency=(1,))
+    outcome = runner.execute(runs, Options(runs=1, duration=1), FakeTarget(), tmp_path)
+    assert outcome.checks_failed == [("cost/check/allowed/memory", "all-allowed: expected expected; seen seen")]
+    assert outcome.completed == [] and fake_load == []
+    assert runner.exit_code(outcome) == 1
+
+
+def test_verify_only_runs_no_load(tmp_path, fake_load, monkeypatch):
+    seen = []
+    monkeypatch.setattr(checks, "run_before", lambda target, scenario, storage, directory: seen.append((scenario["name"], storage)) or [_result("all-allowed", "PASS")])
+    runs = _runs(scenarios=("cost/check/allowed",), storages=("memory", "redis"), workers=(1, 4), concurrency=(1, 50))
+    outcome = runner.execute(runs, Options(runs=1, duration=1), FakeTarget(), tmp_path, verify_only=True)
+    assert seen == [("cost/check/allowed", "memory"), ("cost/check/allowed", "redis")]
+    assert fake_load == [] and runner.exit_code(outcome) == 0
+
+
+def test_a_failed_check_after_the_load_marks_the_run(tmp_path, fake_load, monkeypatch):
+    def after(context):
+        (context["directory"] / "checks.json").write_text("[]")
+        return [checks.CheckResult("all-allowed", "after", "FAIL", "0", "5")]
+    monkeypatch.setattr(checks, "run_after", after)
+    runs = _runs(scenarios=("cost/check/allowed",), storages=("memory",), workers=(1,), concurrency=(1,))
+    outcome = runner.execute(runs, Options(runs=1, duration=1), FakeTarget(), tmp_path)
+    assert outcome.completed == [runs[0].path]
+    assert outcome.checks_failed == [(runs[0].path, "a check after the load failed; see checks.json")]
+    assert json.loads((tmp_path / runs[0].path / "meta.json").read_text())["checks"] == "FAIL"
+
+
+def test_a_run_without_its_checks_is_not_complete(tmp_path, fake_load):
+    options = Options(runs=1, duration=1)
+    runs = _runs(scenarios=("cost/check/allowed",), storages=("memory",), workers=(1,), concurrency=(1,))
+    runner.execute(runs, options, FakeTarget(), tmp_path)
+    (tmp_path / runs[0].path / "checks.json").unlink()
+    assert not runner.is_complete(tmp_path / runs[0].path, runs[0], options)

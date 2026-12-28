@@ -30,6 +30,7 @@ def build_parser() -> argparse.ArgumentParser :
     parser.add_argument("--duration", type=int, default=None, help="exact seconds per measured run, for every group (cannot be combined with --profile)")
     parser.add_argument("--profile", choices=("full", "half"), default="full", help="full: the catalogue's timing; half: every warm-up and run halved")
     parser.add_argument("--dry-run", action="store_true", help="list the runs and the expected time, and stop")
+    parser.add_argument("--verify-only", action="store_true", help="run the behaviour checks only, without load tests")
     parser.add_argument("--target", choices=("local",), default=None, help="where to run: local (this machine; its numbers are never published)")
     parser.add_argument("--results", type=Path, default=None, help="the results folder (default: results/<target>)")
     return parser
@@ -62,7 +63,7 @@ def main(argv : list[str] | None = None) -> int :
     from orchestrator.local import LocalTarget
     for item in skipped :
         print(f"skipped {item.name}: {item.reason}")
-    outcome = runner.execute(runs, options, LocalTarget(), args.results or RESULTS / args.target)
+    outcome = runner.execute(runs, options, LocalTarget(), args.results or RESULTS / args.target, verify_only=args.verify_only)
     runner.print_summary(outcome)
     return runner.exit_code(outcome)
 
