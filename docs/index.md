@@ -11,8 +11,8 @@ hide:
 <p class="hero-tagline"><em>Rate limiting for FastAPI that knows who is knocking.</em></p>
 
 <p class="hero-badges">
-<a href="https://pypi.org/project/fastapi-heimdall/"><img src="https://img.shields.io/pypi/v/fastapi-heimdall?color=%232A2370&label=pypi" alt="PyPI version"></a>
-<a href="https://pypi.org/project/fastapi-heimdall/"><img src="https://img.shields.io/pypi/pyversions/fastapi-heimdall?color=%232A2370" alt="Python versions"></a>
+<a href="https://pypi.org/project/fastapi-heimdall/"><img src="https://img.shields.io/pypi/v/fastapi-heimdall?color=%232A2370&label=pypi&cacheSeconds=3600" alt="PyPI version"></a>
+<a href="https://pypi.org/project/fastapi-heimdall/"><img src="https://img.shields.io/pypi/pyversions/fastapi-heimdall?color=%232A2370&cacheSeconds=3600" alt="Python versions"></a>
 <a href="https://github.com/Achyut-sudo/fastapi-heimdall/blob/HEAD/LICENSE"><img src="https://img.shields.io/badge/license-MIT-F5A314" alt="License: MIT"></a>
 </p>
 
