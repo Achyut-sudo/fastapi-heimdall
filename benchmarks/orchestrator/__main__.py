@@ -1,8 +1,11 @@
 import argparse
 import sys
+from pathlib import Path
 
 import catalogue
 from orchestrator.matrix import Options, describe, expand
+
+RESULTS = Path(__file__).resolve().parent.parent / "results"
 
 
 def _names(text : str) -> tuple[str, ...] :
@@ -27,6 +30,8 @@ def build_parser() -> argparse.ArgumentParser :
     parser.add_argument("--duration", type=int, default=None, help="exact seconds per measured run, for every group (cannot be combined with --profile)")
     parser.add_argument("--profile", choices=("full", "half"), default="full", help="full: the catalogue's timing; half: every warm-up and run halved")
     parser.add_argument("--dry-run", action="store_true", help="list the runs and the expected time, and stop")
+    parser.add_argument("--target", choices=("local",), default=None, help="where to run: local (this machine; its numbers are never published)")
+    parser.add_argument("--results", type=Path, default=None, help="the results folder (default: results/<target>)")
     return parser
 
 
@@ -50,8 +55,16 @@ def main(argv : list[str] | None = None) -> int :
     if args.dry_run :
         print(describe(runs, skipped, options))
         return 0
-    print("error: only --dry-run is available so far", file=sys.stderr)
-    return 2
+    if args.target is None :
+        print("error: choose where to run with --target local (or use --dry-run)", file=sys.stderr)
+        return 2
+    from orchestrator import runner
+    from orchestrator.local import LocalTarget
+    for item in skipped :
+        print(f"skipped {item.name}: {item.reason}")
+    outcome = runner.execute(runs, options, LocalTarget(), args.results or RESULTS / args.target)
+    runner.print_summary(outcome)
+    return runner.exit_code(outcome)
 
 
 if __name__ == "__main__" :
