@@ -321,7 +321,7 @@ publishable on its own. An app uses it like any third-party library.
   Updated for 70    - Decisions 20A, 50, 56A.
   Decision 71 (new) - RedisStorage: one Lua script per check (sorted sets, Redis TIME,
                       milliseconds), a second for settle; StorageUnavailableError for
-                      connection errors; Redis 6.2+.
+                      outages (76); Redis 6.2+.
   Updated for 71    - Decisions 20C, 54, 59 (planned -> decided), the Redis version.
   Decision 72 (new) - RateLimitInfo: an endpoint parameter annotated RateLimitInfo | None
                       receives the request's per-rule usage (tightest first), or None
@@ -335,6 +335,10 @@ publishable on its own. An app uses it like any third-party library.
   Updated for 74    - Decisions 5D (key notes), 19, 45B, 62.
   Decision 75 (new) - Python 3.14+ for 0.1.0; 3.13 support planned for the next version
                       (from __future__ import annotations, uuid4 for request ids).
+  Decision 76 (new) - which Redis errors are outages: connection, timeout, failover,
+                      cluster down, out of memory -> StorageUnavailableError; a wrong
+                      password / ACL is raised as a configuration error.
+  Updated for 76    - Decisions 68, 71.
 ```
 
 ## CORE CONCEPTS
@@ -5374,8 +5378,10 @@ Pros / Cons:
                 - one more rule in the storage contract (60)
 
 DECIDED: B - StorageUnavailableError(reason=None), a HeimdallRuntimeError.
-  - raised by storages with a real backend (RedisStorage: connection errors,
-    timeouts), wrapping the original error with "from"
+  - raised by storages with a real backend (RedisStorage: the outage errors listed in
+    76 - connection errors, timeouts, failover, cluster down, out of memory), wrapping
+    the original error with "from"; a wrong password or ACL is a configuration error,
+    not an outage, and is raised as it is (76)
   - never raised by InMemoryStorage: it has no backend, so any exception inside it is
     a bug (a version that wrapped every exception was reverted for exactly this reason)
   - message (logs): "the rate-limit storage is unavailable" + ": <reason>"; the
@@ -5544,9 +5550,10 @@ DECIDED:
   script files: src/fastapi_heimdall/lua/check_and_record.lua and settle.lua, shipped
     in the wheel and read ONCE at import with importlib.resources - no cost per
     request (Redis still receives each script once, then only its hash)
-  errors (68): redis ConnectionError / TimeoutError -> StorageUnavailableError
+  errors (68, 76): the outage errors (76) -> StorageUnavailableError
     ("<error type> talking to RedisStorage(host=..., port=..., db=...)"), raised from
-    the original; any other error stays itself (a script error is a bug)
+    the original; authentication / authorization errors and every other error stay
+    themselves (a wrong password, a script error, a missing permission are bugs)
 
   Units: scores, windows, durations and TTLs in milliseconds inside Redis; results
   rounded UP to whole seconds (a lock is never reported shorter than it is).
@@ -5761,4 +5768,53 @@ Pros / Cons:
 
 DECIDED: A for 0.1.0; B in the next version (widening requires-python never breaks
   an existing user). C when users ask for it.
+```
+
+
+## DECISION 76: Which Redis errors are outages?
+
+```text
+Problem: RedisStorage wrapped (ConnectionError, TimeoutError) as StorageUnavailableError
+  (68, 71). Checked against every exception in redis-py 4.3.0 and 8.2.0, that was wrong
+  in both directions:
+  - over-wrapped: AuthenticationError and AuthorizationError are subclasses of
+    ConnectionError, so a wrong password or a refused ACL user counted as an outage -
+    with FAIL_OPEN, the endpoints ran unlimited forever, logged as "storage
+    unavailable"
+  - under-wrapped: real outage states are not ConnectionErrors - a failover writing to
+    a read-only replica (ReadOnlyError), a cluster down or without a master
+    (ClusterDownError, MasterDownError), resharding (TryAgainError), maxmemory with no
+    eviction (OutOfMemoryError), no reachable cluster node
+    (RedisClusterUnreachableError), part of the cluster missing (SlotNotCoveredError) -
+    they were answered with a 500 even on a FAIL_OPEN policy
+
+Options:
+  A) Keep (ConnectionError, TimeoutError)
+  B) Wrap every RedisError
+  C) An explicit list of outage errors, with the configuration errors excluded
+Pros / Cons:
+  A  - both problems above stay
+  B  - script errors, a missing permission, data errors - real bugs - would be hidden
+       behind on_cache_failure
+  C  + only "Redis cannot serve right now" triggers on_cache_failure; mistakes stay loud
+     - a list to keep current with redis-py
+
+DECIDED: C.
+  outages -> StorageUnavailableError:
+    ConnectionError (with its subclasses BusyLoadingError, MaxClientsReachedError,
+    MaxConnectionsError, ExternalAuthProviderError - a failing token provider is
+    transient), TimeoutError, ReadOnlyError, ClusterDownError (and MasterDownError),
+    TryAgainError, OutOfMemoryError, RedisClusterUnreachableError, SlotNotCoveredError
+  configuration errors -> raised as they are, caught BEFORE the outage clause (they are
+    ConnectionErrors): AuthenticationError, AuthorizationError
+  everything else -> raised as it is (ResponseError, NoPermissionError, DataError,
+    ClusterCrossSlotError, ...): bugs, answered with a 500
+  - the classes are looked up by name (getattr on redis.exceptions): a name a redis-py
+    version does not have is skipped (redis-py 4.3.0 has no OutOfMemoryError,
+    RedisClusterUnreachableError, MaxClientsReachedError, ExternalAuthProviderError),
+    so the module imports on every supported version
+  - checked with a real password-protected Redis: a wrong password -> 500 with
+    FAIL_OPEN and FAIL_CLOSED; an unreachable server -> 200 / 503 as before
+  - tests inject every error into a real client (no Redis needed), on redis-py 4.3.0
+    and 8.2; they fail against the old tuple
 ```

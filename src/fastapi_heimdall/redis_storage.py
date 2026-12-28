@@ -20,7 +20,24 @@ __all__ = [
     "RedisStorage",
 ]
 
-_UNAVAILABLE = (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)
+
+def _redis_errors(*names : str) -> tuple[type[Exception], ...] :
+    return tuple(error for name in names if (error := getattr(redis.exceptions, name, None)) is not None)
+
+
+_UNAVAILABLE = _redis_errors(
+    "ConnectionError",
+    "TimeoutError",
+    "ReadOnlyError",
+    "ClusterDownError",
+    "TryAgainError",
+    "OutOfMemoryError",
+    "RedisClusterUnreachableError",
+    "SlotNotCoveredError",
+)
+
+_MISCONFIGURED = _redis_errors("AuthenticationError", "AuthorizationError")
+
 _MILLISECONDS = 1000
 _FLUSH_BATCH = 500
 _SCRIPTS = files("fastapi_heimdall") / "lua"
@@ -80,6 +97,8 @@ class RedisStorage :
         policies = json.dumps([_policy_argument(check) for check in checks])
         try :
             allowed, now, payload = await self._check_and_record(keys=keys, args=[request_id, policies])
+        except _MISCONFIGURED :
+            raise
         except _UNAVAILABLE as exc :
             raise self._unavailable(exc) from exc
 
@@ -121,6 +140,8 @@ class RedisStorage :
             return
         try :
             await self._settle(keys=refunded + removed, args=[request_id, len(refunded)])
+        except _MISCONFIGURED :
+            raise
         except _UNAVAILABLE as exc :
             raise self._unavailable(exc) from exc
 
@@ -129,6 +150,8 @@ class RedisStorage :
             return
         try :
             await self._client.delete(*keys)
+        except _MISCONFIGURED :
+            raise
         except _UNAVAILABLE as exc :
             raise self._unavailable(exc) from exc
 
@@ -143,5 +166,7 @@ class RedisStorage :
                     batch = []
             if batch :
                 await self._client.unlink(*batch)
+        except _MISCONFIGURED :
+            raise
         except _UNAVAILABLE as exc :
             raise self._unavailable(exc) from exc

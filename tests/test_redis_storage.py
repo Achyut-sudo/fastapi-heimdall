@@ -330,3 +330,94 @@ class TestRedisOnly:
             responses = [client.get("/x") for _ in range(3)]
         assert [response.status_code for response in responses] == [200, 200, 429]
         assert responses[2].headers["retry-after"] == "300"
+
+
+OUTAGES = [
+    name
+    for name in (
+        "ConnectionError",
+        "TimeoutError",
+        "BusyLoadingError",
+        "MaxClientsReachedError",
+        "MaxConnectionsError",
+        "ExternalAuthProviderError",
+        "ReadOnlyError",
+        "ClusterDownError",
+        "MasterDownError",
+        "TryAgainError",
+        "OutOfMemoryError",
+        "RedisClusterUnreachableError",
+        "SlotNotCoveredError",
+    )
+    if hasattr(redis.exceptions, name)
+]
+MISCONFIGURED = ["AuthenticationError", "AuthorizationError"]
+NOT_OUTAGES = MISCONFIGURED + ["NoPermissionError", "ResponseError", "DataError"]
+
+
+class TestErrorClassification:
+    def failing_storage(self, error):
+        storage = RedisStorage(aioredis.Redis(host="127.0.0.1", port=1))
+
+        async def fail(*args, **kwargs):
+            raise error("injected")
+
+        async def fail_while_scanning(*args, **kwargs):
+            raise error("injected")
+            yield
+
+        storage._check_and_record = fail
+        storage._settle = fail
+        storage._client.delete = fail
+        storage._client.scan_iter = fail_while_scanning
+        return storage
+
+    def operations(self, storage, checks):
+        return (
+            storage.check_and_record(checks.build(), "id"),
+            storage.settle(checks.build(), "id", refund=True, reset=()),
+            storage.unlock(("k",)),
+            storage.flush("p"),
+        )
+
+    @pytest.mark.parametrize("name", OUTAGES)
+    def test_outages_become_storage_unavailable(self, run, name):
+        error = getattr(redis.exceptions, name)
+        storage = self.failing_storage(error)
+        checks = Checks("p", Policy(IP, MinuteRule(5)))
+        for operation in self.operations(storage, checks):
+            with pytest.raises(StorageUnavailableError, match=f"{name} talking to RedisStorage") as info:
+                run(operation)
+            assert isinstance(info.value.__cause__, error)
+
+    @pytest.mark.parametrize("name", NOT_OUTAGES)
+    def test_other_errors_are_raised_unchanged(self, run, name):
+        error = getattr(redis.exceptions, name)
+        storage = self.failing_storage(error)
+        checks = Checks("p", Policy(IP, MinuteRule(5)))
+        for operation in self.operations(storage, checks):
+            with pytest.raises(error) as info:
+                run(operation)
+            assert not isinstance(info.value, StorageUnavailableError)
+
+    def serve(self, error, mode):
+        storage = self.failing_storage(error)
+        limiter, app = RateLimiter(storage, "p"), FastAPI()
+
+        @app.get("/x")
+        @limiter.rate_limit(Policy(IP, MinuteRule(5), on_cache_failure=mode))
+        async def x():
+            return {}
+
+        fastapi_heimdall.bind(app)
+        with make_client(app, raise_server_exceptions=False) as client:
+            return client.get("/x").status_code
+
+    @pytest.mark.parametrize(("mode", "status"), [(OnCacheFailure.FAIL_OPEN, 200), (OnCacheFailure.FAIL_CLOSED, 503)])
+    def test_a_failover_follows_on_cache_failure(self, mode, status):
+        assert self.serve(redis.exceptions.ReadOnlyError, mode) == status
+
+    @pytest.mark.parametrize("name", MISCONFIGURED)
+    @pytest.mark.parametrize("mode", [OnCacheFailure.FAIL_OPEN, OnCacheFailure.FAIL_CLOSED])
+    def test_a_wrong_password_fails_loudly_whatever_the_policy(self, name, mode):
+        assert self.serve(getattr(redis.exceptions, name), mode) == 500
