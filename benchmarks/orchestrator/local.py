@@ -115,6 +115,12 @@ class LocalTarget :
             return health
         raise TargetError(f"the app did not answer /health within {timeout:.0f} seconds")
 
+    def app_usage(self) -> dict :
+        from orchestrator.collect import process_tree
+        if self._app is None :
+            raise TargetError("the app is not running")
+        return process_tree(self._app.pid)
+
     def stop_app(self) -> None :
         if self._app is None :
             return

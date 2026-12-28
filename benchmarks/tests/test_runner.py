@@ -52,6 +52,11 @@ class FakeTarget:
 
 
 @pytest.fixture(autouse=True)
+def no_layers(monkeypatch):
+    monkeypatch.setattr(runner, "prepare", lambda runnable, target, directory, outcome: True)
+
+
+@pytest.fixture(autouse=True)
 def no_checks(monkeypatch):
     def after(context):
         (context["directory"] / "checks.json").write_text("[]")
@@ -202,3 +207,17 @@ def test_a_run_without_its_checks_is_not_complete(tmp_path, fake_load):
     runner.execute(runs, options, FakeTarget(), tmp_path)
     (tmp_path / runs[0].path / "checks.json").unlink()
     assert not runner.is_complete(tmp_path / runs[0].path, runs[0], options)
+
+
+def test_a_failed_layer_stops_the_session_before_the_checks(tmp_path, fake_load, monkeypatch):
+    def prepare(runnable, target, directory, outcome):
+        outcome.layers_failed.append(("layer 2", "the test suite failed"))
+        return False
+    verified = []
+    monkeypatch.setattr(runner, "prepare", prepare)
+    monkeypatch.setattr(runner, "verify", lambda *args: verified.append(args) or True)
+    runs = _runs(scenarios=("cost/check/allowed",), storages=("memory",), workers=(1,), concurrency=(1,))
+    outcome = runner.execute(runs, Options(runs=1, duration=1), FakeTarget(), tmp_path)
+    assert verified == [] and fake_load == [] and outcome.completed == []
+    assert runner.exit_code(outcome) == 1
+    assert "LAYER 2 FAILED: the test suite failed" in runner.summary(outcome)

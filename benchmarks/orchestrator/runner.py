@@ -9,7 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from loadgen import settings
-from orchestrator import checks
+from orchestrator import checks, environment
+from orchestrator.collect import Sampler
 from orchestrator.matrix import TARGETS, Options, Run
 
 LATER_STEP = {
@@ -26,6 +27,7 @@ class Outcome:
     skipped : list[tuple[str, str]] = field(default_factory=list)
     failed : list[tuple[str, str]] = field(default_factory=list)
     checks_failed : list[tuple[str, str]] = field(default_factory=list)
+    layers_failed : list[tuple[str, str]] = field(default_factory=list)
 
 
 def _log(message : str) -> None :
@@ -76,7 +78,11 @@ def _load(target, run : Run, base_url : str, lua : Path, seconds : int, result :
     env = {**os.environ, "BENCH_LUA_SETTINGS": str(lua)}
     if result is not None :
         env["BENCH_RESULT"] = str(result)
-    completed = subprocess.run(command, env=env, capture_output=True, text=True)
+    if result is None :
+        completed = subprocess.run(command, env=env, capture_output=True, text=True)
+    else :
+        with Sampler(target, run.storage != "memory", result.with_name(result.name.replace("run", "stats", 1))) :
+            completed = subprocess.run(command, env=env, capture_output=True, text=True)
     if completed.returncode != 0 :
         raise RuntimeError(f"{command[0]} failed: {completed.stderr.strip()[-500:]}")
     if result is None :
@@ -84,7 +90,7 @@ def _load(target, run : Run, base_url : str, lua : Path, seconds : int, result :
     return json.loads(result.read_text())
 
 
-def execute_run(run : Run, options : Options, target, directory : Path) -> None :
+def execute_run(run : Run, options : Options, target, directory : Path, session : str | None = None) -> None :
     directory.mkdir(parents=True, exist_ok=True)
     timing = run.timing(options)
     spec = run_spec(run, target)
@@ -98,6 +104,7 @@ def execute_run(run : Run, options : Options, target, directory : Path) -> None 
         "workers": run.workers,
         "load": list(run.load),
         "phase": run.phase,
+        "session": session,
         "timing": timing,
         "started": datetime.now(timezone.utc).isoformat(),
         "status": "running",
@@ -142,6 +149,27 @@ def verify(runnable : list[Run], target, results : Path, outcome : Outcome) -> b
     return not outcome.checks_failed
 
 
+def prepare(runnable : list[Run], target, session_directory : Path, outcome : Outcome) -> bool :
+    library_version = runnable[0].scenario["library_version"]
+    uses_redis = any(run.storage != "memory" for run in runnable)
+    session_directory.mkdir(parents=True, exist_ok=True)
+    _log("layer 1: the environment")
+    found = environment.record(library_version, target, {run.scenario["tool"] for run in runnable}, uses_redis)
+    (session_directory / "environment.json").write_text(json.dumps(found, indent=2))
+    _log(f"  fastapi-heimdall {found['packages']['fastapi-heimdall']} from {found['library_location']}; Python {found['python']}; Redis {(found['redis'] or {}).get('version', 'not used')}")
+    if found["problems"] :
+        outcome.layers_failed += [("layer 1", problem) for problem in found["problems"]]
+        return False
+    _log(f"layer 2: the library's test suite from tag v{library_version}")
+    suite = environment.run_suite(library_version, target, uses_redis, session_directory)
+    (session_directory / "suite.json").write_text(json.dumps(suite, indent=2))
+    _log(f"  commit {suite['commit'][:12]}: {suite['counts']} in {suite['seconds']} s; imported from {suite['imported_from']}")
+    if suite["returncode"] != 0 or suite["imported_from"] is None :
+        outcome.layers_failed.append(("layer 2", f"the test suite failed (exit {suite['returncode']}, {suite['counts']}); see suite.txt"))
+        return False
+    return True
+
+
 def execute(runs : list[Run], options : Options, target, results : Path, verify_only : bool = False) -> Outcome :
     outcome = Outcome()
     runnable = []
@@ -153,7 +181,13 @@ def execute(runs : list[Run], options : Options, target, results : Path, verify_
             runnable.append(run)
     if any(run.storage != "memory" for run in runnable) :
         target.start_redis()
+    session = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     try :
+        if not runnable :
+            return outcome
+        if not prepare(runnable, target, results / "sessions" / session, outcome) :
+            _log("the session stopped before the load tests")
+            return outcome
         if not verify(runnable, target, results, outcome) :
             _log("layer 3 failed: no load tests are run")
             return outcome
@@ -168,7 +202,7 @@ def execute(runs : list[Run], options : Options, target, results : Path, verify_
             _log(f"[{number}/{len(runnable)}] {run.path}")
             started = time.monotonic()
             try :
-                execute_run(run, options, target, directory)
+                execute_run(run, options, target, directory, session)
             except Exception as error :
                 outcome.failed.append((run.path, f"{type(error).__name__}: {error}"))
                 _log(f"    FAILED: {type(error).__name__}: {error}")
@@ -190,11 +224,12 @@ def summary(outcome : Outcome) -> str :
     lines += [f"  skipped {path}: {reason}" for path, reason in outcome.skipped]
     lines += [f"  FAILED {path}: {reason}" for path, reason in outcome.failed]
     lines += [f"  CHECK FAILED {path}: {reason}" for path, reason in outcome.checks_failed]
+    lines += [f"  {layer.upper()} FAILED: {reason}" for layer, reason in outcome.layers_failed]
     return "\n".join(lines)
 
 
 def exit_code(outcome : Outcome) -> int :
-    return 1 if outcome.failed or outcome.checks_failed else 0
+    return 1 if outcome.failed or outcome.checks_failed or outcome.layers_failed else 0
 
 
 def print_summary(outcome : Outcome) -> None :

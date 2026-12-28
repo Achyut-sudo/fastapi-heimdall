@@ -318,7 +318,7 @@ BEFORE = {
 
 
 def _results(directory : Path, target : str) -> list[dict] :
-    return [json.loads(path.read_text()) for path in sorted((directory / target).glob("run*.json"))]
+    return [json.loads(path.read_text()) for path in sorted((directory / target).glob("run[0-9]*.json"))]
 
 
 def after_no_unexpected_errors(context : dict) :

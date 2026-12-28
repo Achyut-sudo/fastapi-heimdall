@@ -1,0 +1,106 @@
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+from orchestrator import environment
+from orchestrator.collect import Sampler, cpu_seconds, process_tree, summarise
+
+
+class Target:
+    name = "fake"
+
+    def __init__(self, redis=None):
+        self._redis = redis
+
+    def redis_url(self):
+        return "redis://127.0.0.1:1/0"
+
+    def redis_client(self):
+        if self._redis is None:
+            raise ConnectionError("refused")
+        return self._redis
+
+    def app_usage(self):
+        return {"processes": 1, "cpu_seconds": 1.0, "rss_kb": 100}
+
+
+class Redis:
+    def info(self, section=None):
+        return {"redis_version": "7.4.0", "used_memory": 10, "connected_clients": 1, "instantaneous_ops_per_sec": 5, "used_cpu_sys": 1.0, "used_cpu_user": 2.0}
+
+
+def test_the_environment_records_versions_and_the_lock():
+    found = environment.record("0.1.0", Target(Redis()), set(), True)
+    assert found["problems"] == []
+    assert found["packages"]["fastapi-heimdall"] == "0.1.0"
+    assert "site-packages" in found["library_location"]
+    assert found["redis"]["version"] == "7.4.0"
+    assert len(found["uv_lock_sha256"]) == 64
+
+
+def test_the_environment_refuses_another_library_version():
+    found = environment.record("9.9.9", Target(), set(), False)
+    assert found["problems"] == ["fastapi-heimdall 0.1.0 is installed, but the benchmark is for 9.9.9"]
+
+
+def test_the_environment_refuses_an_unreachable_redis_and_a_missing_tool():
+    found = environment.record("0.1.0", Target(), {"no-such-load-tool"}, True)
+    assert "no-such-load-tool is needed by the selected runs, but is not installed" in found["problems"]
+    assert any(problem.startswith("Redis at redis://127.0.0.1:1/0 is not reachable") for problem in found["problems"])
+
+
+def test_the_suite_uses_its_own_redis_database():
+    assert environment._suite_redis_url(Target()) == "redis://127.0.0.1:1/14"
+
+
+def test_the_location_plugin_stops_a_run_from_elsewhere(tmp_path):
+    (tmp_path / "heimdall_location.py").write_text(environment.LOCATION_PLUGIN)
+    (tmp_path / "test_nothing.py").write_text("def test_nothing():\n    pass\n")
+    env = {**os.environ, "PYTHONPATH": str(tmp_path), "HEIMDALL_EXPECTED_SITE_PACKAGES": str(tmp_path)}
+    completed = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "heimdall_location", str(tmp_path)],
+        cwd=tmp_path, env=env, capture_output=True, text=True,
+    )
+    assert completed.returncode == 3
+    assert "not the installed package" in completed.stdout + completed.stderr
+
+
+@pytest.mark.parametrize(("text", "seconds"), [("0:01.25", 1.25), ("12:03.50", 723.5), ("01:02:03", 3723.0), ("2-01:00:00", 176400.0)])
+def test_cpu_time_is_read_in_the_macos_and_linux_forms(text, seconds):
+    assert cpu_seconds(text) == seconds
+
+
+def test_the_process_tree_includes_children():
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+    try:
+        assert process_tree(os.getpid())["processes"] >= 2
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_the_sampler_writes_samples_and_summarises_them(tmp_path):
+    path = tmp_path / "stats1.json"
+    with Sampler(Target(Redis()), True, path, interval=0.05):
+        pass
+    samples = json.loads(path.read_text())["samples"]
+    assert len(samples) >= 2 and "app" in samples[0] and "redis" in samples[0]
+    rows = [
+        {"t": 0, "app": {"cpu_seconds": 0, "rss_kb": 10}, "redis": {"cpu_seconds": 0, "used_memory": 5}},
+        {"t": 2, "app": {"cpu_seconds": 3, "rss_kb": 30}, "redis": {"cpu_seconds": 1, "used_memory": 4}},
+    ]
+    assert summarise(rows) == {
+        "app": {"cpu_percent": 150.0, "memory_start": 10, "memory_end": 30, "memory_peak": 30},
+        "redis": {"cpu_percent": 50.0, "memory_start": 5, "memory_end": 4, "memory_peak": 5},
+    }
+
+
+def test_a_failed_reading_is_recorded_not_raised(tmp_path):
+    path = tmp_path / "stats1.json"
+    with Sampler(Target(), False, path, interval=0.05) as sampler:
+        sampler.target.app_usage = lambda: 1 / 0
+    samples = json.loads(path.read_text())["samples"]
+    assert any("app_error" in sample for sample in samples)
