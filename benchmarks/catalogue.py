@@ -34,12 +34,15 @@ class CatalogueError(ValueError):
 def load(path : Path = CATALOGUE_PATH) -> dict[str, dict] :
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     defaults = data["defaults"]
+    timing = data["timing"]
+    _validate_timing(timing)
     scenarios = {}
     for name, entry in data["scenarios"].items() :
         scenario = _merge(defaults, entry)
         scenario["name"] = name
         scenario["group"] = name.split("/", 1)[0]
         scenario["library_version"] = data["library_version"]
+        scenario["timing"] = {**timing["default"], **timing.get(scenario["group"], {})}
         _validate(name, scenario)
         scenarios[name] = scenario
     return scenarios
@@ -78,6 +81,17 @@ def _merge(defaults : dict, entry : dict) -> dict :
 
 def _fail(name : str, problem : str) :
     raise CatalogueError(f"scenario {name!r}: {problem}")
+
+
+def _validate_timing(timing : dict) -> None :
+    if "default" not in timing :
+        raise CatalogueError("timing needs a default entry")
+    for key, entry in timing.items() :
+        if key != "default" and key not in GROUPS :
+            raise CatalogueError(f"timing: unknown group {key!r}")
+        for field, value in entry.items() :
+            if field not in ("warmup_seconds", "run_seconds", "runs") or type(value) is not int or value < (0 if field == "warmup_seconds" else 1) :
+                raise CatalogueError(f"timing {key!r}: {field} must be a whole number of seconds or runs, got {value!r}")
 
 
 def _validate(name : str, scenario : dict) -> None :

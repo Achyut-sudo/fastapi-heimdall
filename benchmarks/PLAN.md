@@ -75,10 +75,20 @@ over **internal IP addresses**:
     which makes p99 and p99.9 look better than users would see). It measures the soak,
     and the tail latency near saturation.
   - The Lua scripts write each run's results as JSON, for the report.
-- **Warm-up:** 30 seconds of load before each measurement, not recorded.
-- **Measurement:** 60 seconds per run, at a fixed concurrency (`wrk`) or a fixed rate
-  (`wrk2`), as the scenario says; **3 runs per scenario**;
-  the median run is reported, with the spread.
+- **Warm-up and measurement:** a warm-up that is not recorded, then **3 measured runs**
+  per target, at a fixed concurrency (`wrk`) or a fixed rate (`wrk2`), as the scenario
+  says; the median run is reported, with the spread. The lengths are set per group in
+  the catalogue's `timing`:
+  - **every group but `configuration`:** a 30-second warm-up, then 3 runs of 60 seconds;
+  - **`configuration`:** a 10-second warm-up, then 3 runs of 30 seconds. Its scenarios
+    compare variants with each other under steady load, which 30 seconds measures well,
+    and it holds 156 of the 250 runs: the full lengths would make the whole benchmark
+    take about 32 hours instead of about 22.
+  - `--profile half` halves every warm-up and run (30-second runs; 15 seconds for
+    `configuration`), for when there is less time; `--profile full`, the default, is the
+    timing above. `--duration` sets the seconds per run exactly, for every group, and
+    cannot be combined with `--profile`; `--runs` sets the number of runs. None of them
+    changes the soak, which exists to show behaviour over a long time.
 - **Metrics:** requests per second; latency at p50, p90, p99 and p99.9; error rate;
   status codes (200 vs 429); CPU of the `app` and `redis` VMs (for Memorystore, which has
   no VM, its CPU comes from Cloud Monitoring); memory of the app processes; Redis
@@ -268,6 +278,34 @@ deletion as its action), so Google deletes them by itself even if `down` never r
 example when the laptop disconnects before the end. Memorystore has no such setting, so
 `status`, and the end of every run, warn clearly while it still exists.
 
+## Sessions
+
+A full run does not need to happen in one go. Each group can run in its own session,
+with the machines created at its start and deleted at its end, and the results of all
+sessions are merged by the report. The planned sessions (times from `--dry-run`):
+
+| Session | Groups | Runs | Time |
+|---|---|---|---|
+| 1 | `cost`, `features`, `correctness` | 42 | about 4 h 30 min |
+| 2 | `configuration` | 156 | about 8 h 55 min |
+| 3 | `load` | 42 | about 5 h |
+| 4 | `stability` | 10 | about 4 h |
+
+With `--profile half`, the sessions take about 2 h 20 min, 4 h 35 min, 2 h 30 min and
+3 h 30 min (the soak keeps its full length): about 13 hours in total, instead of 22.
+
+Merged sessions stay comparable because:
+
+- **every session uses the same setup:** the same machine types and zone, the same
+  Ubuntu image, the same Redis version and the same `uv.lock`; each session records its
+  versions, and the report refuses to merge sessions whose versions differ;
+- **a comparison never spans two sessions:** `/limited` against `/baseline`, and the
+  variants of one scenario, always run in the same session, because a session runs
+  whole groups; only the summary combines groups;
+- **every session is checked on its own:** it runs layers 1-3 before its load tests;
+- **a session resumes:** started again, it skips the combinations that already have
+  complete results, so a failure loses one combination, not the session.
+
 ## Choosing what to run
 
 | Option | Example | Default |
@@ -277,7 +315,9 @@ example when the laptop disconnects before the end. Memorystore has no such sett
 | `--storages` | `--storages memory,redis` | the scenario's storages |
 | `--workers` | `--workers 1` | the scenario's workers |
 | `--concurrency` | `--concurrency 1,50` | the scenario's concurrency |
-| `--runs`, `--duration` | `--runs 3 --duration 60` | 3 runs of 60 s |
+| `--profile` | `--profile half`: every warm-up and run halved | `full`: the catalogue's timing |
+| `--duration` | `--duration 45`: exactly 45 s per run, every group (not with `--profile`) | the profile's timing |
+| `--runs` | `--runs 1` | 3 |
 | `--verify-only` | layers 1-3 only (minutes instead of hours) | off |
 | `--dry-run` | lists every run that would happen, by name and options, and the expected time, without running anything | off |
 | `--keep` | (`all` only) do not delete the machines at the end | off |
@@ -354,6 +394,10 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
    request. `oha` was dropped: it sends the same headers on every request, so it cannot
    simulate many callers. Considered: `oha`, `wrk`, `wrk2`, `k6`, `vegeta`, `locust`,
    `hey`.
+10. **Run lengths are set per group** (`configuration`: a 10-second warm-up and 3 runs of
+    30 seconds; every other group: 30 seconds and 3 runs of 60 seconds), which brings the
+    full run from about 32 hours to about 22; **a full run is split into sessions by
+    group,** merged by the report, with the same versions required in every session.
 
 ## Open questions
 

@@ -1,5 +1,9 @@
 {
   "library_version": "0.1.0",
+  "timing": {
+    "default": {"warmup_seconds": 30, "run_seconds": 60, "runs": 3},
+    "configuration": {"warmup_seconds": 10, "run_seconds": 30, "runs": 3}
+  },
   "defaults": {
     "endpoint": {"kind": "plain"},
     "policies": [
