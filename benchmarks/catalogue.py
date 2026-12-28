@@ -5,6 +5,8 @@ from pathlib import Path
 
 CATALOGUE_PATH = Path(__file__).with_name("scenarios.json")
 
+OUTAGES = ("stop", "freeze", "failover")
+TARGETS = ("limited", "baseline")
 GROUPS = ("cost", "configuration", "features", "load", "correctness", "stability")
 STORAGES = ("memory", "redis", "memorystore", "memorystore-tls")
 TOOLS = ("wrk", "wrk2")
@@ -105,6 +107,17 @@ def _validate(name : str, scenario : dict) -> None :
             _fail(name, f"{key} must be a non-empty list of {', '.join(allowed)}, got {values!r}")
     if scenario["tool"] not in TOOLS :
         _fail(name, f"tool must be one of {', '.join(TOOLS)}, got {scenario['tool']!r}")
+    if "targets" in scenario :
+        targets = scenario["targets"]
+        if type(targets) is not list or "limited" not in targets or any(target not in TARGETS for target in targets) or len(set(targets)) != len(targets) :
+            _fail(name, f"targets must be a list of {', '.join(TARGETS)} that includes limited, got {targets!r}")
+    if "outages" in scenario :
+        outages = scenario["outages"]
+        if type(outages) is not dict or set(outages) != set(scenario["storages"]) or any(not kinds or any(kind not in OUTAGES for kind in kinds) for kinds in outages.values()) :
+            _fail(name, f"outages must give each of the scenario's storages a non-empty list of {', '.join(OUTAGES)}, got {outages!r}")
+    for entry in scenario.get("exclude", []) :
+        if set(entry) != {"storage", "workers", "reason"} or entry["storage"] not in scenario["storages"] or entry["workers"] not in scenario["workers"] or not entry["reason"] :
+            _fail(name, f"an exclude entry needs a storage and a worker count of the scenario, and a reason, got {entry!r}")
     if scenario["callers"] not in CALLERS :
         _fail(name, f"callers must be one of {', '.join(CALLERS)}, got {scenario['callers']!r}")
     if not scenario["workers"] or any(type(worker) is not int or worker < 1 for worker in scenario["workers"]) :

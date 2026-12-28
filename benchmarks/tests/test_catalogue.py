@@ -81,6 +81,11 @@ def test_a_prefix_does_not_match_a_longer_word(scenarios):
         (lambda s: s["cost/check/allowed"].update({"tool": "oha"}), "tool must be one of wrk, wrk2"),
         (lambda s: s["configuration/identity-source/path"].update({"endpoint": {"kind": "plain"}}), "needs endpoint kind 'path'"),
         (lambda s: s["cost/check/allowed"].update({"policies": []}), "needs 1 to 5 policies"),
+        (lambda s: s["cost/check/allowed"].update({"exclude": [{"storage": "memory", "workers": 8, "reason": "x"}]}), "an exclude entry needs"),
+        (lambda s: s["stability/outage/fail-open"]["outages"].update({"redis": ["unplug"]}), "outages must give each"),
+        (lambda s: s["cost/check/allowed"].update({"targets": ["baseline"]}), "targets must be a list"),
+        (lambda s: s["stability/outage/fail-open"]["outages"].pop("memorystore"), "outages must give each"),
+        (lambda s: s["cost/check/allowed"].update({"exclude": [{"storage": "memory", "workers": 1, "reason": ""}]}), "an exclude entry needs"),
     ],
 )
 def test_mistakes_are_refused(tmp_path, change, message):

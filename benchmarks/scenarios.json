@@ -329,6 +329,9 @@
       "concurrency": [1000],
       "callers": "one",
       "burst": {"size": 1000, "limit": 100, "repeat": 20},
+      "exclude": [
+        {"storage": "memory", "workers": 4, "reason": "in-memory storage counts in each worker separately, so 4 workers allow up to 4 times the limit"}
+      ],
       "checks": ["exactly-limit-allowed-per-burst"]
     },
     "stability/soak/steady": {
@@ -341,6 +344,7 @@
       "rates": [0.5],
       "tool": "wrk2",
       "duration_minutes": 45,
+      "targets": ["limited"],
       "checks": ["latency-flat", "memory-flat", "keys-expire", "no-unexpected-errors"]
     },
     "stability/outage/fail-open": {
@@ -352,6 +356,7 @@
       "workers": [4],
       "concurrency": [50],
       "socket_timeouts": [0.5, null],
+      "outages": {"redis": ["stop", "freeze"], "memorystore": ["failover"]},
       "checks": ["allowed-during-outage", "recovers-without-restart"]
     },
     "stability/outage/fail-closed": {
@@ -363,6 +368,7 @@
       "workers": [4],
       "concurrency": [50],
       "socket_timeouts": [0.5, null],
+      "outages": {"redis": ["stop", "freeze"], "memorystore": ["failover"]},
       "checks": ["unavailable-during-outage", "recovers-without-restart"]
     }
   }

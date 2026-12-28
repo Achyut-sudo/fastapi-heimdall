@@ -157,7 +157,7 @@ def test_runs_that_cannot_run_here_are_skipped_with_reasons(tmp_path, fake_load)
     assert reasons["load/rate/near-saturation/redis/w1-r50"].startswith("rate runs need")
     assert reasons["correctness/exactness/bursts/redis/w1-c1000"].startswith("bursts are run")
     assert reasons["stability/soak/steady/redis/w4-r50"].startswith("the soak")
-    assert reasons["stability/outage/fail-open/redis/w4-c50/timeout-0.5s"].startswith("outages")
+    assert reasons["stability/outage/fail-open/redis/w4-c50/timeout-0.5s/stop"].startswith("outages")
     assert all(path.startswith("cost/check/allowed/") for path in outcome.completed)
 
 

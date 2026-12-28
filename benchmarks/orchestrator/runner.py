@@ -11,7 +11,7 @@ from pathlib import Path
 from loadgen import settings
 from orchestrator import checks, environment
 from orchestrator.collect import Sampler
-from orchestrator.matrix import TARGETS, Options, Run
+from orchestrator.matrix import Options, Run
 
 LATER_STEP = {
     "burst": "bursts are run by the exactness runner, not built yet",
@@ -48,7 +48,7 @@ def _not_runnable(run : Run, target) -> str | None :
 
 def _expected_files(run : Run, options : Options) -> list[str] :
     count = run.timing(options)["runs"]
-    return [f"{name}/run{index}.json" for name in TARGETS for index in range(1, count + 1)]
+    return [f"{name}/run{index}.json" for name in run.targets for index in range(1, count + 1)]
 
 
 def is_complete(directory : Path, run : Run, options : Options) -> bool :
@@ -116,7 +116,7 @@ def execute_run(run : Run, options : Options, target, directory : Path, session 
     base_url = target.start_app(spec_path, run.workers)
     try :
         target.health(base_url, {"scenario": run.name, "phase": run.phase, "storage": run.storage})
-        for name in TARGETS :
+        for name in run.targets :
             lua = settings.write_settings(directory / f"{name}.lua", run.scenario, name, tokens)
             (directory / name).mkdir(exist_ok=True)
             if timing["warmup_seconds"] > 0 :

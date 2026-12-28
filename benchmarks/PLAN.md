@@ -83,7 +83,7 @@ over **internal IP addresses**:
   - **`configuration`:** a 10-second warm-up, then 3 runs of 30 seconds. Its scenarios
     compare variants with each other under steady load, which 30 seconds measures well,
     and it holds 156 of the 250 runs: the full lengths would make the whole benchmark
-    take about 32 hours instead of about 22.
+    take about 32 hours instead of about 21.
   - `--profile half` halves every warm-up and run (30-second runs; 15 seconds for
     `configuration`), for when there is less time; `--profile full`, the default, is the
     timing above. `--duration` sets the seconds per run exactly, for every group, and
@@ -210,9 +210,9 @@ exceeded and the action is applied, writing the lockout and strike keys).
 | `features/rate-limit-info/with` | the same endpoint with a `RateLimitInfo \| None` parameter | memory, redis | 1 | 1, 50 | many | `remaining` counts down; `tightest` is the right rule |
 | `load/concurrency/levels` | the reference policy; `wrk` | memory, redis, memorystore | 1, 4 | 1, 10, 50, 200 | many | no unexpected errors at any level |
 | `load/rate/near-saturation` | the reference policy; `wrk2` at 50 %, 80 % and 95 % of the maximum throughput that `load/concurrency/levels` measured for the same storage and workers | memory, redis, memorystore | 1, 4 | rate: 50 %, 80 %, 95 % of the maximum | many | no unexpected errors; p99 and p99.9 recorded without coordinated omission |
-| `correctness/exactness/bursts` | bursts of 1000 simultaneous requests against a limit of 100, repeated 20 times | memory, redis, memorystore | 1, 4 | 1000 (the burst) | one | exactly 100 allowed per burst with redis and memorystore, and with memory at 1 worker; memory at 4 workers is expected to allow more (each process counts on its own): measured and reported |
-| `stability/soak/steady` | 30-60 minutes at a steady rate, many distinct callers, short windows; `wrk2` | memory, redis | 4 | rate: 50 % of the maximum | many | latency and process memory flat (memory's lazy expiry measured); Redis keys expire, no build-up |
-| `stability/outage/fail-open` | `FAIL_OPEN`; redis: Redis stopped and restarted during the load; memorystore: a manual failover during the load; socket timeouts 0.5 s and the defaults | redis, memorystore | 4 | 50 | many | 200 during the outage; recovery without a restart |
+| `correctness/exactness/bursts` | bursts of 1000 simultaneous requests against a limit of 100, repeated 20 times | memory, redis, memorystore | 1, 4 (memory: 1 only) | 1000 (the burst) | one | exactly 100 allowed per burst |
+| `stability/soak/steady` | 45 minutes at a steady rate, many distinct callers, short windows; `wrk2`; `/limited` only (its checks are about the limiter) | memory, redis | 4 | rate: 50 % of the maximum | many | latency and process memory flat (memory's lazy expiry measured); Redis keys expire, no build-up |
+| `stability/outage/fail-open` | `FAIL_OPEN`; redis: Redis stopped (refused connections), and in a separate run frozen (nothing answers), then brought back, during the load; memorystore: a manual failover during the load; socket timeouts 0.5 s and the defaults | redis, memorystore | 4 | 50 | many | 200 during the outage; recovery without a restart |
 | `stability/outage/fail-closed` | the same with `FAIL_CLOSED` | redis, memorystore | 4 | 50 | many | 503 during the outage; recovery without a restart |
 
 `memory` has no backend, so it cannot fail: the outage scenarios do not run with it.
@@ -293,13 +293,14 @@ sessions are merged by the report. The planned sessions (times from `--dry-run`)
 
 | Session | Groups | Runs | Time |
 |---|---|---|---|
-| 1 | `cost`, `features`, `correctness` | 42 | about 4 h 30 min |
+| 1 | `cost`, `features`, `correctness` | 41 | about 4 h 30 min |
 | 2 | `configuration` | 156 | about 8 h 55 min |
 | 3 | `load` | 42 | about 5 h |
-| 4 | `stability` | 10 | about 4 h |
+| 4 | `stability` | 14 | about 3 h |
 
 With `--profile half`, the sessions take about 2 h 20 min, 4 h 35 min, 2 h 30 min and
-3 h 30 min (the soak keeps its full length): about 13 hours in total, instead of 22.
+2 h 15 min (the soak keeps its full length): about 11 h 35 min in total, instead of
+about 21 hours.
 
 Merged sessions stay comparable because:
 
@@ -403,7 +404,7 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
    `hey`.
 10. **Run lengths are set per group** (`configuration`: a 10-second warm-up and 3 runs of
     30 seconds; every other group: 30 seconds and 3 runs of 60 seconds), which brings the
-    full run from about 32 hours to about 22; **a full run is split into sessions by
+    full run from about 32 hours to about 21; **a full run is split into sessions by
     group,** merged by the report, with the same versions required in every session.
 
 11. **Checks before the load use a check copy of each scenario** (limits of 3, locks of
@@ -419,6 +420,44 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
     tolerance. `nothing-counted-during-a-lock` waits just over the minute and expects the
     caller to be allowed again. Considered: reading the lock and the counters from Redis
     (exact, but Redis only, and tied to the library's internal key layout).
+13. **`wrk2` stays, and runs only in the cloud.** It is the only fixed-rate tool that
+    reuses the Lua script (so `wrk` and `wrk2` send the same requests) and the lightest,
+    so the load machine does not distort the numbers; it does not build on Apple
+    Silicon, so local runs skip the rate runs and the soak, with that reason, and the
+    first thing run in the cloud is a short smoke test of them (`--profile half`).
+    Considered: k6 (on the laptop, but much more CPU per request, and the request
+    variation written a second time in JavaScript), vegeta (needs a request generator
+    at tens of thousands per second), oha (the same headers on every request), locust
+    (too slow), and dropping `load/rate` (loses latency at a normal load).
+14. **The maximum throughput for the rate runs and the soak is measured just before
+    them:** 20 seconds of `wrk` at concurrency 200 on `/limited`, after a short warm-up,
+    for the same storage and worker count, saved with the runs; `/limited` and
+    `/baseline` then get the same absolute rate. About 4 minutes in a full run.
+    Considered: reusing the best result of `load/concurrency/levels` (no extra time, but
+    the rate runs and the soak could only run after it, in the same session).
+15. **Bursts are sent by the orchestrator in Python:** it opens all the burst's
+    connections first, then releases every request at once, and counts the answers;
+    **each burst uses a new caller,** so no burst waits for the previous one's minute to
+    pass (20 bursts take under a minute instead of 20). Considered: `wrk` (it runs for a
+    length of time, not a number of requests) and waiting a minute between bursts
+    (about 2 hours in a full run).
+16. **Memory bursts run with 1 worker only.** In-memory storage counts in each worker
+    separately, so with 4 workers a burst can let through anywhere from 1 to 4 times
+    the limit, and "exactly 100" would fail by design; redis and memorystore keep 1
+    and 4 workers. A scenario's `exclude` entries skip such combinations, with the
+    reason. Considered: keeping memory at 4 workers with a looser check (at most the
+    limit per worker), which could hide a real race.
+17. **Our own Redis is broken in two ways, in separate runs: stopped** (every connection
+    refused at once, like a crash) **and frozen** (connections stay open, nothing
+    answers, like a hung server or a network cut); Memorystore uses its failover. The
+    freeze is what the socket-timeout variants are for: with a 0.5-second timeout each
+    request gets its FAIL_OPEN or FAIL_CLOSED answer after 0.5 seconds, and with no
+    timeout requests wait until Redis returns. Considered: only stopping (the timeout
+    variants would show the same thing) and only freezing (misses the plain crash).
+18. **The soak runs on `/limited` only.** It tests the limiter over time (latency and
+    memory stay flat, keys expire), and `/baseline` has no limiter, so a 45-minute soak
+    of it would add nothing; this saves about 1.5 hours of the `stability` session.
+    A scenario's `targets` lists the targets it measures (default: both).
 
 ## Open questions
 

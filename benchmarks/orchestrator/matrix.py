@@ -4,7 +4,6 @@ import catalogue
 
 RESTART_SECONDS = 5
 PROFILES = {"full": 1.0, "half": 0.5}
-TARGETS = ("limited", "baseline")
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +42,11 @@ class Run:
     load : tuple[str, float]
     phase : str
     socket_timeout : float | None
+    outage : str | None = None
+
+    @property
+    def targets(self) -> tuple[str, ...] :
+        return tuple(self.scenario.get("targets", catalogue.TARGETS))
 
     @property
     def path(self) -> str :
@@ -53,6 +57,8 @@ class Run:
             parts.append(self.phase)
         if "socket_timeouts" in self.scenario :
             parts.append("timeout-default" if self.socket_timeout is None else f"timeout-{self.socket_timeout}s")
+        if self.outage is not None :
+            parts.append(self.outage)
         return "/".join(parts)
 
     def timing(self, options : Options) -> dict :
@@ -74,7 +80,7 @@ class Run:
             measured = self.scenario["burst"]["repeat"] * 2
         else :
             measured = timing["runs"] * timing["run_seconds"]
-        return RESTART_SECONDS + len(TARGETS) * (timing["warmup_seconds"] + measured)
+        return RESTART_SECONDS + len(self.targets) * (timing["warmup_seconds"] + measured)
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,12 +118,17 @@ def expand(scenarios : dict[str, dict], options : Options) -> tuple[list[Run], l
             skipped.append(problem)
             continue
         timeouts = scenario.get("socket_timeouts", [None])
+        excluded = {(entry["storage"], entry["workers"]): entry["reason"] for entry in scenario.get("exclude", [])}
         for storage in storages :
             for worker_count in workers :
+                if (storage, worker_count) in excluded :
+                    skipped.append(Skipped(f"{name}/{storage}/w{worker_count}", excluded[(storage, worker_count)]))
+                    continue
                 for load in loads :
                     for phase in scenario["phases"] :
                         for timeout in timeouts :
-                            runs.append(Run(scenario, name, storage, worker_count, load, phase, timeout))
+                            for outage in scenario.get("outages", {}).get(storage, [None]) :
+                                runs.append(Run(scenario, name, storage, worker_count, load, phase, timeout, outage))
     return runs, skipped
 
 

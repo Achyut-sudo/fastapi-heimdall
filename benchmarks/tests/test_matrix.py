@@ -44,7 +44,14 @@ def test_actions_run_both_phases():
 
 def test_outages_run_each_socket_timeout():
     found, _ = paths(Options(scenarios=("stability/outage/fail-open",), storages=("redis",)))
-    assert found == ["stability/outage/fail-open/redis/w4-c50/timeout-0.5s", "stability/outage/fail-open/redis/w4-c50/timeout-default"]
+    assert found == [
+        "stability/outage/fail-open/redis/w4-c50/timeout-0.5s/stop",
+        "stability/outage/fail-open/redis/w4-c50/timeout-0.5s/freeze",
+        "stability/outage/fail-open/redis/w4-c50/timeout-default/stop",
+        "stability/outage/fail-open/redis/w4-c50/timeout-default/freeze",
+    ]
+    found, _ = paths(Options(scenarios=("stability/outage/fail-open",), storages=("memorystore",)))
+    assert found == ["stability/outage/fail-open/memorystore/w4-c50/timeout-0.5s/failover", "stability/outage/fail-open/memorystore/w4-c50/timeout-default/failover"]
 
 
 def test_wrk2_scenarios_use_rates_and_ignore_concurrency():
@@ -64,7 +71,7 @@ def test_every_result_path_is_unique():
 
 def test_the_whole_catalogue():
     found, skipped = paths(Options())
-    assert skipped == []
+    assert [item.name for item in skipped] == ["correctness/exactness/bursts/memory/w4"]
     assert len({path.split("/", 3)[0] for path in found}) == len(catalogue.GROUPS)
 
 
@@ -110,7 +117,7 @@ def test_the_options_override_the_timing():
 def test_the_full_run_and_the_sessions():
     runs, _ = expand(SCENARIOS, Options())
     hours = sum(run.estimated_seconds(Options()) for run in runs) / 3600
-    assert 22 <= hours <= 23
+    assert 21 <= hours <= 22
     per_group = {}
     for run in runs:
         per_group[run.scenario["group"]] = per_group.get(run.scenario["group"], 0) + run.estimated_seconds(Options()) / 3600
@@ -145,3 +152,19 @@ def test_duration_and_profile_cannot_be_combined():
 def test_an_unknown_profile_is_refused():
     with pytest.raises(catalogue.CatalogueError, match="unknown profile 'quarter'"):
         Options(profile="quarter")
+
+
+def test_an_excluded_combination_is_skipped_with_its_reason():
+    found, skipped = paths(Options(scenarios=("correctness/exactness/bursts",)))
+    assert "correctness/exactness/bursts/memory/w1-c1000" in found
+    assert not any(path.startswith("correctness/exactness/bursts/memory/w4") for path in found)
+    assert "correctness/exactness/bursts/redis/w4-c1000" in found
+    assert skipped[0].reason.startswith("in-memory storage counts in each worker separately")
+
+
+def test_the_soak_measures_limited_only():
+    runs, _ = expand(SCENARIOS, Options(scenarios=("stability/soak/steady",), storages=("redis",)))
+    assert runs[0].targets == ("limited",)
+    assert runs[0].estimated_seconds(Options()) == 5 + 30 + 45 * 60
+    other, _ = expand(SCENARIOS, Options(scenarios=("cost/check/allowed",), storages=("redis",), workers=(1,), concurrency=(1,)))
+    assert other[0].targets == ("limited", "baseline")
