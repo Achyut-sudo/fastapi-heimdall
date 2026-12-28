@@ -71,9 +71,23 @@ over **internal IP addresses**:
 - **Fresh state:** the app is restarted between scenarios, and Redis is flushed. Each
   scenario also uses its own key prefix, so leftover keys can never affect another
   scenario, even where a managed service does not allow flushing.
-- **Identities:** unless a scenario says otherwise, requests come from many simulated
-  client IPs (a header set by the load generator, trusted through uvicorn's proxy
-  settings), so that one caller's counter does not dominate.
+- **Concurrency is not the number of users.** Concurrency is the number of requests in
+  flight at the same moment: at concurrency 10, the load generator behaves like 10
+  clients that never pause, each sending its next request as soon as the previous
+  answer arrives. Real users pause between clicks, so 10 such clients produce as much
+  traffic as hundreds or thousands of real users. The levels mean:
+  - **1:** one request at a time; nothing waits behind anything else, so this is the
+    cleanest measure of the time the limiter adds;
+  - **10:** light traffic;
+  - **50:** a busy but healthy server;
+  - **200:** more than one server keeps up with; requests queue, which shows the maximum
+    throughput and whether the limiter makes things worse under pressure.
+- **Identities are a separate setting from concurrency.** For the limiter, a "user" is an
+  identity value (here, a client IP). Unless a scenario says otherwise, each request
+  carries a different simulated client IP from a large pool (a header set by the load
+  generator, trusted only from the `load` VM through uvicorn's proxy settings), so that
+  no identity reaches its limit and the limit is not what is measured. Scenarios that
+  need rejections (2, 8) reuse the same identity on purpose.
 
 ## Scenarios
 
@@ -83,14 +97,74 @@ Every scenario is compared with the same endpoint **without** a limiter, in the 
 |---|---|---|---|
 | 1 | **Base cost, allowed requests** | no limit / `InMemoryStorage` / own Redis / Memorystore; 1 policy, 1 rule; the limit never reached | What does one check cost? |
 | 2 | **Base cost, rejected requests** | the same, with the limit always exceeded | What does a 429 cost? |
-| 3 | **Configuration size** | 1, 3, 5 policies; 1, 2, 3 rules per policy | How does the cost grow with the configuration? |
-| 4 | **Identity kinds** | `IP`, a header, a body model field, `IP \| header`, a custom resolver | What does resolving an identity cost? |
+| 3 | **Policies and rules** | see [Configuration scenarios](#configuration-scenarios) | How does the cost grow with the number of policies and rules? |
+| 4 | **Identities** | see [Configuration scenarios](#configuration-scenarios) | What do the identity's source, size and resolver cost? |
 | 5 | **Failure counting** | `count=FAILURES` with `reset_on_success`, a mix of 401 and 200 responses | What does the after-phase cost? |
 | 6 | **`RateLimitInfo`** | an endpoint with and without the info parameter | What does building the info cost? |
 | 7 | **Concurrency and workers** | concurrency 1, 10, 50, 200; 1 and 4 uvicorn workers | How does it behave under contention? |
 | 8 | **Exactness under load** | bursts of N simultaneous requests against a limit L (for example N = 1000, L = 100), repeated 20 times, with 1 and 4 workers | Is the limit exact? (`InMemoryStorage` counts per process, so only Redis is expected to be exact across workers.) |
 | 9 | **Soak** | 30-60 minutes at a steady rate, many distinct callers, short windows | Do latency, process memory and Redis keys stay flat? (`InMemoryStorage` expires lazily, so its memory growth is measured and reported.) |
 | 10 | **Redis outage under load** | own Redis: stopped and restarted during the load; Memorystore: a manual failover during the load; `FAIL_OPEN` vs `FAIL_CLOSED`; socket timeouts 0.5 s vs the defaults | How long are requests during an outage, and is recovery automatic? |
+| 11 | **Actions** | see [Configuration scenarios](#configuration-scenarios) | Do lockouts and escalation cost more than a plain reject? |
+| 12 | **Endpoint limit vs shared budget** | see [Configuration scenarios](#configuration-scenarios) | Does a shared budget cost more than a `rate_limit`? |
+| 13 | **Exemptions** | see [Configuration scenarios](#configuration-scenarios) | What does an `exempt` function cost? |
+| 14 | **Key format** | see [Configuration scenarios](#configuration-scenarios) | Does `long_keys=True` cost anything? |
+
+### Configuration scenarios
+
+These measure how the **configuration** an app chooses changes the cost. Each variant is
+compared with the no-limiter baseline and with the simplest setup (one policy on `IP`,
+one rule, `Reject`), at concurrency 1 (the clean per-request cost) and 50 (a busy
+server), with all requests allowed unless stated.
+
+**3. Policies and rules**
+
+| Variant | Setup |
+|---|---|
+| 3a | 1 policy × 1 rule (the reference) |
+| 3b | 1 policy × 3 rules (minute, hour, day) |
+| 3c | 3 policies × 1 rule |
+| 3d | 5 policies × 1 rule (the maximum number of policies) |
+| 3e | 5 policies × 3 rules (the largest configuration allowed) |
+
+**4. Identities**
+
+| Variant | Setup | What it isolates |
+|---|---|---|
+| 4a | **source:** `IP` | the client address (the reference) |
+| 4b | **source:** a header | reading a request header |
+| 4c | **source:** a cookie | parsing the `Cookie` header |
+| 4d | **source:** `Authorization: Bearer …` | parsing the credentials |
+| 4e | **source:** a path parameter | the route's path parameters |
+| 4f | **source:** a query parameter | parsing the query string |
+| 4g | **source:** a body model field (`from_model`) | reading the validated body |
+| 4h | **source:** an endpoint argument from a dependency (`from_argument`) | a resolved dependency |
+| 4i | **custom resolver**, trivial (returns a header) | the custom-resolver path itself |
+| 4j | **custom resolver**, doing real work (for example, decoding a signed token) | a realistic resolver; the library's share is the difference from 4i |
+| 4k | **combination size:** 1, 2, 3 and 5 parts (`IP`, `IP \| header`, `IP \| header \| cookie`, …, 5 is the maximum) | building and hashing a combined identity |
+| 4l | **value size:** short (10 bytes), medium (200 bytes) and long (4 KB) values, such as a long token | hashing longer values |
+
+**11. Actions**
+
+| Variant | Setup |
+|---|---|
+| 11a | `Reject` (the reference) |
+| 11b | `Lockout` |
+| 11c | `RandomLockout` |
+| 11d | `EscalatingLockout` (it also reads and writes the strikes) |
+
+Each runs with all requests allowed (the action is never triggered: does it cost
+anything just by being configured?) and with the limit exceeded (the action is applied:
+the lockout and strikes keys are written).
+
+**12. Endpoint limit vs shared budget:** the same policy as a `rate_limit` and as a
+`Budget` shared by 1 and by 5 endpoints.
+
+**13. Exemptions:** no `exempt` function; a sync function returning `False` (checked, not
+exempt); a sync function returning `True` (exempt: the storage is skipped); an async
+function returning `False`.
+
+**14. Key format:** `long_keys=False` (the default) vs `long_keys=True`.
 
 ### Which storage runs which scenario
 
@@ -98,14 +172,18 @@ Every scenario is compared with the same endpoint **without** a limiter, in the 
 |---|---|---|---|---|
 | 1 | Base cost, allowed | yes | yes | yes (+ one run with TLS) |
 | 2 | Base cost, rejected | yes | yes | yes |
-| 3 | Configuration size | yes | yes | no: the work is inside the app, around one Redis call |
-| 4 | Identity kinds | yes | yes | no: identity resolution happens in the app |
+| 3 | Policies and rules | yes | yes | no: the work is inside the app, around one Redis call |
+| 4 | Identities | yes | yes | no: identity resolution happens in the app |
 | 5 | Failure counting | yes | yes | yes: the after-phase is a second Redis call |
 | 6 | `RateLimitInfo` | yes | yes | no: the info is built in the app |
 | 7 | Concurrency and workers | yes | yes | yes |
 | 8 | Exactness under load | yes, 1 worker (exact) and 4 workers (expected to allow more: each process counts on its own; measured to show how much) | yes, 1 and 4 workers | yes, 1 and 4 workers |
 | 9 | Soak | yes: its memory growth is the main thing to measure (lazy expiry) | yes | no: the same Redis software as our own |
 | 10 | Outage | no: it has no backend, so it cannot fail | yes: Redis stopped and restarted | as a **failover**: the Standard tier's manual failover during the load (the outage a managed-Redis user would actually see; it also exercises the `ReadOnlyError` classification) |
+| 11 | Actions | yes | yes | no: the same Redis software as our own |
+| 12 | Endpoint limit vs shared budget | yes | yes | no: the difference is in the app |
+| 13 | Exemptions | yes | yes | no: decided in the app, before any storage call |
+| 14 | Key format | yes | yes | no: the keys are built in the app |
 
 ## Micro-benchmarks
 
