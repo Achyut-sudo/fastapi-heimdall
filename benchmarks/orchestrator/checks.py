@@ -74,11 +74,11 @@ class Session :
     def app(self, scenario : dict) :
         self._apps += 1
         if self.storage != "memory" :
-            self.target.flush_redis()
+            self.target.flush_redis(self.storage)
         spec = {
             "scenario": scenario,
             "storage": self.storage,
-            "redis_url": self.target.redis_url() if self.storage != "memory" else None,
+            "redis_url": self.target.redis_url(self.storage) if self.storage != "memory" else None,
             "prefix": "bench-check",
             "phase": scenario["phases"][0],
             "socket_timeout": None,

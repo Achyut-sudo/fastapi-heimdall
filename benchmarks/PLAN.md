@@ -31,7 +31,7 @@ of the library.
 
 ## Environment
 
-Three separate virtual machines on Google Cloud, in **one zone**, on **one VPC**, talking
+Three separate virtual machines on Google Cloud, in **one zone** (`us-central1-a`), on **one VPC**, talking
 over **internal IP addresses**:
 
 | VM | Role | Type |
@@ -381,8 +381,11 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
    script. The Terraform state file is never committed.
 2. **The Performance page goes live with the phase 1 results.** The comparison with other
    libraries (phase 2) is added to it later.
-3. **The Google Cloud project, region and zone: parked**, to be decided before the first
-   run.
+3. **The region is `us-central1` and the zone `us-central1-a`;** the project is set
+   before the first run (`bench.sh` reads it, nothing in the repository names it). The
+   region does not change the results, since all traffic stays inside one zone; it is
+   usually Google Cloud's cheapest, with c3 machines and Memorystore always available.
+   Considered: `asia-south1` (Mumbai: quicker SSH from India, typically 10-20 % dearer).
 4. **Memorystore is part of phase 1,** as a second, realistic Redis setup, for the
    scenarios whose storages include it in the catalogue.
 5. **Scenarios are grouped by the question they answer** (six groups); storage, workers
@@ -471,7 +474,39 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
     wait; blocking is only a safety net. The missing warning about the default pool in
     the library's `redis.md` is parked for 0.1.1. Considered: the default pool (as the
     docs show) and a plain larger pool (fails instead of waiting if ever exceeded).
+21. **The orchestrator controls the app and redis VMs through a small control service
+    on each,** not SSH: HTTP endpoints to start and stop the app (with its spec and
+    worker count), read its CPU and memory, and stop, freeze, restore and flush Redis.
+    It listens only on the private network, the firewall allows it only from the load
+    VM, and it exists only as long as the VMs. No SSH keys or SSH access are created
+    for the benchmark, so nothing reaches into the Google Cloud account beyond the
+    machines' own lifetime. Considered: SSH with a key Terraform creates (the private
+    key ends up in Terraform's state, its backup and the VM metadata), SSH with a key
+    created on the load VM (one key, but still an SSH pathway to manage), and
+    `gcloud compute ssh` from the load VM (a service account allowed to log in to
+    other VMs).
+22. **The laptop never connects to the VMs.** `bench.sh up` creates the machines with
+    the run options in the load VM's metadata; the load VM starts the orchestrator by
+    itself when it boots, and writes its progress and results to a Cloud Storage
+    bucket, which `bench.sh status` and `fetch` read with the user's own gcloud login.
+    The load VM's service account may write only to that bucket; `down` deletes the
+    VMs, and the bucket once its results are fetched. Considered: SSH through IAP
+    (gcloud creates an SSH key on the laptop) and an IAP tunnel to the load VM's
+    control service (an extra firewall rule, and status only while the tunnel is open).
+23. **The VMs set themselves up at boot, and `bench.sh up --source` decides where their
+    code comes from.** Each VM's startup script installs what it needs (Redis; uv,
+    Python 3.14 and the locked packages; `wrk` and `wrk2` built on the load VM), starts
+    its control service, and the load VM then starts the orchestrator: there is no
+    separate set-up step. `--source local` (the default) uploads the code as it is on
+    the laptop to the bucket; `--source github` clones the current commit, which must
+    be pushed (`bench.sh` checks). Every session records its source, its commit and
+    whether the code had uncommitted changes, and the report refuses to publish a
+    session that ran uncommitted code. The VMs reach the internet (PyPI, Ubuntu
+    packages, GitHub) through Cloud NAT, outgoing only. Considered: a pre-built machine
+    image (faster boot, but one more thing to build and keep current) and a single
+    source (local only: nothing ties results to a pushed commit; GitHub only: every try
+    needs a push).
 
 ## Open questions
 
-None. The Google Cloud project, region and zone are parked (decision 3).
+None. The Google Cloud project is set before the first run (decision 3).

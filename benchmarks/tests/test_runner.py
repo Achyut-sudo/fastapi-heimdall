@@ -22,16 +22,16 @@ class FakeTarget:
     def tool_missing(self, tool):
         return None
 
-    def redis_url(self):
+    def redis_url(self, storage="redis"):
         return "redis://fake"
 
-    def redis_client(self):
+    def redis_client(self, storage="redis"):
         raise AssertionError("no Redis in the fake target")
 
     def start_redis(self):
         self.events.append("start_redis")
 
-    def flush_redis(self):
+    def flush_redis(self, storage="redis"):
         self.events.append("flush_redis")
 
     def start_app(self, spec_path, workers):

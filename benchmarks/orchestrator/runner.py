@@ -31,8 +31,31 @@ class Outcome:
     layers_failed : list[tuple[str, str]] = field(default_factory=list)
 
 
+LOG = {"file": None}
+
+
 def _log(message : str) -> None :
-    print(f"{datetime.now().strftime('%H:%M:%S')}  {message}", flush=True)
+    line = f"{datetime.now().strftime('%H:%M:%S')}  {message}"
+    print(line, flush=True)
+    if LOG["file"] is not None :
+        with LOG["file"].open("a") as log :
+            log.write(line + "\n")
+
+
+def write_status(results : Path, state : str, outcome : "Outcome", total : int, current : str | None = None) -> None :
+    status = {
+        "state": state,
+        "total": total,
+        "completed": len(outcome.completed),
+        "resumed": len(outcome.resumed),
+        "failed": len(outcome.failed),
+        "skipped": len(outcome.skipped),
+        "checks_failed": len(outcome.checks_failed),
+        "layers_failed": len(outcome.layers_failed),
+        "current": current,
+        "updated": datetime.now(timezone.utc).isoformat(),
+    }
+    (results / "status.json").write_text(json.dumps(status, indent=2))
 
 
 def _not_runnable(run : Run, target) -> str | None :
@@ -73,7 +96,7 @@ def run_spec(run : Run, target) -> dict :
     return {
         "scenario": run.scenario,
         "storage": run.storage,
-        "redis_url": target.redis_url() if run.storage != "memory" else None,
+        "redis_url": target.redis_url(run.storage) if run.storage != "memory" else None,
         "prefix": prefix,
         "phase": run.phase,
         "socket_timeout": run.socket_timeout,
@@ -92,7 +115,7 @@ def _load(target, run : Run, base_url : str, lua : Path, seconds : int, result :
     if result is None :
         completed = subprocess.run(command, env=env, capture_output=True, text=True)
     else :
-        with Sampler(target, run.storage != "memory", result.with_name(result.name.replace("run", "stats", 1) if result.name.startswith("run") else f"stats-{result.name}")) :
+        with Sampler(target, run.storage != "memory", storage=run.storage, path=result.with_name(result.name.replace("run", "stats", 1) if result.name.startswith("run") else f"stats-{result.name}")) :
             completed = subprocess.run(command, env=env, capture_output=True, text=True)
     if completed.returncode != 0 :
         raise RuntimeError(f"{command[0]} failed: {completed.stderr.strip()[-500:]}")
@@ -105,8 +128,8 @@ def _describe(name : str, label : str, result : dict) -> None :
     _log(f"    {name} {label}: {result['requests_per_second']:.0f} requests/s, p99 {result['latency']['p99_us'] / 1000:.2f} ms, statuses {result['statuses']}")
 
 
-def count_keys(target, prefix : str) -> int :
-    return sum(1 for _ in target.redis_client().scan_iter(match=f"{prefix}:*", count=1000))
+def count_keys(target, prefix : str, storage : str = "redis") -> int :
+    return sum(1 for _ in target.redis_client(storage).scan_iter(match=f"{prefix}:*", count=1000))
 
 
 def maximum_throughput(context : dict) -> float :
@@ -147,10 +170,10 @@ def _soak(context : dict) -> None :
     for index in range(1, run.soak_segments + 1) :
         _describe("limited", f"segment {index}/{run.soak_segments}", _load(target, run, context["base_url"], lua, SOAK_SEGMENT_SECONDS, directory / "limited" / f"run{index}.json", rate=rate))
     if run.storage != "memory" :
-        at_end = count_keys(target, context["prefix"])
+        at_end = count_keys(target, context["prefix"], run.storage)
         _log(f"    {at_end} keys at the end; waiting {EXPIRY_WAIT_SECONDS} s for them to expire")
         time.sleep(EXPIRY_WAIT_SECONDS)
-        after = count_keys(target, context["prefix"])
+        after = count_keys(target, context["prefix"], run.storage)
         (directory / "soak.json").write_text(json.dumps({"keys_at_end": at_end, "keys_after_expiry": after, "waited_seconds": EXPIRY_WAIT_SECONDS}, indent=2))
 
 
@@ -172,7 +195,7 @@ def _outage(context : dict) -> None :
         _describe(name, "recovery", _load(target, run, context["base_url"], lua, RECOVERY_SECONDS, directory / name / "recovery.json"))
         _describe(name, "after", _load(target, run, context["base_url"], lua, timing["run_seconds"], directory / name / "after.json"))
         if name == "limited" :
-            keys_after_recovery = count_keys(target, context["prefix"])
+            keys_after_recovery = count_keys(target, context["prefix"], run.storage)
     found = {"app_pid_before": pid_before, "app_pid_after": target.app_pid(), "keys_after_recovery": keys_after_recovery}
     (directory / "outage.json").write_text(json.dumps(found, indent=2))
 
@@ -218,11 +241,11 @@ def execute_run(run : Run, options : Options, target, directory : Path, session 
     }
     (directory / "meta.json").write_text(json.dumps(meta, indent=2))
     if run.storage != "memory" :
-        target.flush_redis()
+        target.flush_redis(run.storage)
     tokens = settings.write_tokens(directory / "tokens.txt") if settings.needs_tokens(run.scenario) else None
     base_url = target.start_app(spec_path, run.workers)
     context = {
-        "run": run, "options": options, "directory": directory, "prefix": spec["prefix"], "redis": target.redis_client,
+        "run": run, "options": options, "directory": directory, "prefix": spec["prefix"], "redis": lambda : target.redis_client(run.storage),
         "target": target, "timing": timing, "tokens": tokens, "base_url": base_url, "session": session,
         "calibration": calibration or directory / "calibration",
     }
@@ -258,9 +281,9 @@ def prepare(runnable : list[Run], target, session_directory : Path, outcome : Ou
     uses_redis = any(run.storage != "memory" for run in runnable)
     session_directory.mkdir(parents=True, exist_ok=True)
     _log("layer 1: the environment")
-    found = environment.record(library_version, target, set().union(*(run.tools for run in runnable)), uses_redis)
+    found = environment.record(library_version, target, set().union(*(run.tools for run in runnable)), uses_redis, {run.storage for run in runnable if run.storage != "memory"})
     (session_directory / "environment.json").write_text(json.dumps(found, indent=2))
-    _log(f"  fastapi-heimdall {found['packages']['fastapi-heimdall']} from {found['library_location']}; Python {found['python']}; Redis {(found['redis'] or {}).get('version', 'not used')}")
+    _log(f"  fastapi-heimdall {found['packages']['fastapi-heimdall']} from {found['library_location']}; Python {found['python']}; Redis {', '.join(f'{name} {value["version"]}' for name, value in (found['redis'] or {}).items()) or 'not used'}")
     if found["problems"] :
         outcome.layers_failed += [("layer 1", problem) for problem in found["problems"]]
         return False
@@ -281,9 +304,19 @@ def raise_open_file_limit(wanted : int = 65536) -> None :
         resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
 
 
-def execute(runs : list[Run], options : Options, target, results : Path, verify_only : bool = False) -> Outcome :
+def execute(runs : list[Run], options : Options, target, results : Path, verify_only : bool = False, sync=None) -> Outcome :
     raise_open_file_limit()
+    results.mkdir(parents=True, exist_ok=True)
+    LOG["file"] = results / "progress.log"
     outcome = Outcome()
+
+    def publish(state : str, current : str | None = None) -> None :
+        write_status(results, state, outcome, len(runs), current)
+        if sync is not None :
+            problem = sync(results)
+            if problem :
+                _log(f"  could not copy the results: {problem}")
+
     runnable = []
     for run in runs :
         reason = _not_runnable(run, target)
@@ -294,6 +327,7 @@ def execute(runs : list[Run], options : Options, target, results : Path, verify_
     if any(run.storage != "memory" for run in runnable) :
         target.start_redis()
     session = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    publish("preparing")
     try :
         if not runnable :
             return outcome
@@ -312,19 +346,24 @@ def execute(runs : list[Run], options : Options, target, results : Path, verify_
                 _log(f"[{number}/{len(runnable)}] {run.path}: already complete, skipped")
                 continue
             _log(f"[{number}/{len(runnable)}] {run.path}")
+            write_status(results, "running", outcome, len(runs), run.path)
             started = time.monotonic()
             try :
                 execute_run(run, options, target, directory, session, results / "calibration")
             except Exception as error :
                 outcome.failed.append((run.path, f"{type(error).__name__}: {error}"))
                 _log(f"    FAILED: {type(error).__name__}: {error}")
+                publish("running")
                 continue
             outcome.completed.append(run.path)
             if json.loads((directory / "meta.json").read_text())["checks"] == "FAIL" :
                 outcome.checks_failed.append((run.path, "a check after the load failed; see checks.json"))
             _log(f"    done in {time.monotonic() - started:.0f} s")
+            publish("running")
     finally :
         target.close()
+        publish("failed" if exit_code(outcome) else "finished")
+        LOG["file"] = None
     return outcome
 
 

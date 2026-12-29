@@ -32,8 +32,9 @@ def process_tree(root : int) -> dict :
 
 class Sampler :
 
-    def __init__(self, target, uses_redis : bool, path : Path, interval : float = 1.0) :
+    def __init__(self, target, uses_redis : bool, path : Path, interval : float = 1.0, storage : str = "redis") :
         self.target = target
+        self.storage = storage
         self.uses_redis = uses_redis
         self.path = path
         self.interval = interval
@@ -64,7 +65,7 @@ class Sampler :
         self.samples.append(self._sample(started))
 
     def __enter__(self) :
-        self._redis = self.target.redis_client() if self.uses_redis else None
+        self._redis = self.target.redis_client(self.storage) if self.uses_redis else None
         self._thread.start()
         return self
 

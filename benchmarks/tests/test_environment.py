@@ -15,10 +15,10 @@ class Target:
     def __init__(self, redis=None):
         self._redis = redis
 
-    def redis_url(self):
+    def redis_url(self, storage="redis"):
         return "redis://127.0.0.1:1/0"
 
-    def redis_client(self):
+    def redis_client(self, storage="redis"):
         if self._redis is None:
             raise ConnectionError("refused")
         return self._redis
@@ -40,7 +40,7 @@ def test_the_environment_records_versions_and_the_lock():
     assert found["problems"] == []
     assert found["packages"]["fastapi-heimdall"] == "0.1.0"
     assert "site-packages" in found["library_location"]
-    assert found["redis"]["version"] == "7.4.0"
+    assert found["redis"] == {"redis": {"version": "7.4.0", "url": "redis://127.0.0.1:1/0"}}
     assert len(found["uv_lock_sha256"]) == 64
 
 
@@ -52,7 +52,7 @@ def test_the_environment_refuses_another_library_version():
 def test_the_environment_refuses_an_unreachable_redis_and_a_missing_tool():
     found = environment.record("0.1.0", Target(), {"no-such-load-tool"}, True)
     assert "no-such-load-tool is needed by the selected runs, but is not installed" in found["problems"]
-    assert any(problem.startswith("Redis at redis://127.0.0.1:1/0 is not reachable") for problem in found["problems"])
+    assert any(problem.startswith("redis at redis://127.0.0.1:1/0 is not reachable") for problem in found["problems"])
 
 
 def test_the_suite_uses_its_own_redis_database():
@@ -107,3 +107,9 @@ def test_a_failed_reading_is_recorded_not_raised(tmp_path):
         sampler.target.app_usage = lambda: 1 / 0
     samples = json.loads(path.read_text())["samples"]
     assert any("app_error" in sample for sample in samples)
+
+
+def test_a_redis_password_is_never_recorded():
+    assert environment._without_password("redis://:s3cret@10.0.0.3:6379/0") == "redis://:***@10.0.0.3:6379/0"
+    assert environment._without_password("rediss://user:s3cret@host:6378/0") == "rediss://user:***@host:6378/0"
+    assert environment._without_password("redis://10.0.0.3:6379/0") == "redis://10.0.0.3:6379/0"

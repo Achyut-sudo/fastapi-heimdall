@@ -229,7 +229,7 @@ def test_the_keys_are_counted_right_after_the_limited_target(tmp_path, monkeypat
         return None
 
     monkeypatch.setattr(runner, "_load", load)
-    monkeypatch.setattr(runner, "count_keys", lambda target, prefix: events.append("count") or 42)
+    monkeypatch.setattr(runner, "count_keys", lambda target, prefix, storage="redis": events.append("count") or 42)
     run = _run("stability/outage/fail-open", socket_timeout=0.5, outage="stop")
     assert run.targets == ("limited",)
     context = {"run": run, "timing": run.timing(Options(runs=1, duration=1)), "directory": tmp_path, "tokens": None, "base_url": "http://fake", "target": Target(), "prefix": "bench-x"}

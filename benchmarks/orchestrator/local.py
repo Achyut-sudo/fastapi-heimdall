@@ -1,15 +1,12 @@
-import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
-BENCHMARKS = Path(__file__).resolve().parent.parent
+from orchestrator.target import BENCHMARKS, Target, TargetError
 REDIS_CONTAINER = "heimdall-bench-redis"
 REDIS_PORT = 6399
 REDIS_IMAGE = "redis:7.4"
@@ -17,10 +14,6 @@ UNAVAILABLE_STORAGES = {
     "memorystore": "Memorystore exists only in Google Cloud",
     "memorystore-tls": "Memorystore exists only in Google Cloud",
 }
-
-
-class TargetError(RuntimeError):
-    pass
 
 
 def _free_port() -> int :
@@ -33,7 +26,7 @@ def _docker(*args : str, check : bool = True) -> subprocess.CompletedProcess :
     return subprocess.run(["docker", *args], capture_output=True, text=True, check=check)
 
 
-class LocalTarget :
+class LocalTarget(Target) :
 
     name = "local"
 
@@ -49,17 +42,10 @@ class LocalTarget :
             return "docker is not installed, so there is no local Redis"
         return None
 
-    def tool_missing(self, tool : str) -> str | None :
-        if shutil.which(tool) is None :
-            return f"{tool} is not installed on this machine"
-        return None
-
-    def redis_url(self) -> str :
+    def redis_url(self, storage : str = "redis") -> str :
+        if storage != "redis" :
+            raise TargetError(f"the local target has no {storage}")
         return f"redis://127.0.0.1:{REDIS_PORT}/0"
-
-    def redis_client(self) :
-        import redis
-        return redis.Redis.from_url(self.redis_url())
 
     def start_redis(self) -> None :
         self._owns_redis = True
@@ -98,7 +84,7 @@ class LocalTarget :
             case _ :
                 raise TargetError(f"the local target cannot end a {kind!r} outage")
 
-    def flush_redis(self) -> None :
+    def flush_redis(self, storage : str = "redis") -> None :
         _docker("exec", REDIS_CONTAINER, "redis-cli", "FLUSHALL")
 
     def stop_redis(self) -> None :
@@ -122,22 +108,10 @@ class LocalTarget :
         )
         return f"http://127.0.0.1:{self._port}"
 
-    def health(self, base_url : str, expected : dict, timeout : float = 30.0) -> dict :
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline :
-            if self._app is not None and self._app.poll() is not None :
-                raise TargetError(f"the app stopped while starting: {self._app.stderr.read()[-2000:]}")
-            try :
-                with urllib.request.urlopen(f"{base_url}/health", timeout=1) as response :
-                    health = json.loads(response.read())
-            except (urllib.error.URLError, ConnectionError, TimeoutError) :
-                time.sleep(0.1)
-                continue
-            wrong = {key: (value, health.get(key)) for key, value in expected.items() if health.get(key) != value}
-            if wrong :
-                raise TargetError(f"the app reports the wrong setup (expected, reported): {wrong}")
-            return health
-        raise TargetError(f"the app did not answer /health within {timeout:.0f} seconds")
+    def app_failed(self) -> str | None :
+        if self._app is not None and self._app.poll() is not None :
+            return self._app.stderr.read()[-2000:]
+        return None
 
     def app_pid(self) -> int :
         if self._app is None :
@@ -160,13 +134,6 @@ class LocalTarget :
             self._app.kill()
             self._app.wait()
         self._app = None
-
-    def load_command(self, tool : str, base_url : str, connections : int, seconds : int, rate : float | None = None) -> list[str] :
-        threads = max(1, min(connections, os.cpu_count() or 1, 4))
-        command = [tool, f"-t{threads}", f"-c{connections}", f"-d{seconds}s", "-s", str(BENCHMARKS / "loadgen" / "bench.lua")]
-        if rate is not None :
-            command += [f"-R{max(1, round(rate))}"]
-        return command + ["--latency", base_url]
 
     def close(self) -> None :
         self.stop_app()

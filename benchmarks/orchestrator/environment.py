@@ -42,7 +42,7 @@ def _first_line(command : list[str]) -> str | None :
     return output.splitlines()[0] if output else None
 
 
-def record(library_version : str, target, tools : set[str], uses_redis : bool) -> dict :
+def record(library_version : str, target, tools : set[str], uses_redis : bool, storages : set[str] | None = None) -> dict :
     problems = []
     try :
         check_library(library_version)
@@ -67,13 +67,23 @@ def record(library_version : str, target, tools : set[str], uses_redis : bool) -
             problems.append(f"{tool} is needed by the selected runs, but is not installed")
         environment["tools"][tool] = version
     if uses_redis :
-        try :
-            info = target.redis_client().info("server")
-            environment["redis"] = {"version": info["redis_version"], "url": target.redis_url()}
-        except Exception as error :
-            problems.append(f"Redis at {target.redis_url()} is not reachable: {type(error).__name__}: {error}")
+        environment["redis"] = {}
+        for storage in sorted(storages or {"redis"}) :
+            try :
+                info = target.redis_client(storage).info("server")
+                environment["redis"][storage] = {"version": info["redis_version"], "url": _without_password(target.redis_url(storage))}
+            except Exception as error :
+                problems.append(f"{storage} at {_without_password(target.redis_url(storage))} is not reachable: {type(error).__name__}: {error}")
     environment["problems"] = problems
     return environment
+
+
+def _without_password(url : str) -> str :
+    from urllib.parse import urlsplit, urlunsplit
+    parts = urlsplit(url)
+    if parts.password is None :
+        return url
+    return urlunsplit(parts._replace(netloc=f"{parts.username or ''}:***@{parts.hostname}" + (f":{parts.port}" if parts.port else "")))
 
 
 def _suite_redis_url(target) -> str :
