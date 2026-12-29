@@ -135,6 +135,9 @@ def test_a_freeze_without_a_timeout_is_expected_to_hang(tmp_path):
     hanging = _run("stability/outage/fail-open", socket_timeout=None, outage="freeze")
     _outage(tmp_path, _segment({}, timeout=50))
     assert _after(_context(tmp_path, hanging), "allowed-during-outage").status == "PASS"
+    _outage(tmp_path, _segment({"200": 96}, timeout=96))
+    result = _after(_context(tmp_path, hanging), "allowed-during-outage")
+    assert result.status == "PASS" and result.seen.startswith("0 answered")
     _outage(tmp_path, _segment({"200": 900}))
     assert _after(_context(tmp_path, hanging), "allowed-during-outage").status == "FAIL"
 
@@ -233,3 +236,10 @@ def test_the_keys_are_counted_right_after_the_limited_target(tmp_path, monkeypat
     runner._outage(context)
     assert events == ["before", "break", "during", "restore", "recovery", "after", "count"]
     assert json.loads((tmp_path / "outage.json").read_text()) == {"app_pid_before": 7, "app_pid_after": 7, "keys_after_recovery": 42}
+
+
+def test_burst_latency_percentiles():
+    from orchestrator.burst import percentile
+    values = [float(index) for index in range(1, 1001)]
+    assert (percentile(values, 0.5), percentile(values, 0.99), percentile(values, 1.0)) == (500.0, 990.0, 1000.0)
+    assert percentile([7.0], 0.99) == 7.0

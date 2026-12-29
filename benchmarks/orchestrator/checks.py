@@ -460,7 +460,7 @@ def _segment(context : dict, name : str) -> dict :
 
 
 def _answered(result : dict) -> int :
-    return sum(result["statuses"].values())
+    return max(0, sum(result["statuses"].values()) - result["errors"]["timeout"])
 
 
 def _hangs(run) -> bool :
