@@ -267,18 +267,23 @@ Memorystore, every test except those, which the report lists by name.
 
 ## Running it: `benchmarks/bench.sh`
 
-One command runs everything; each step can also be run on its own.
+One command runs everything; each step can also be run on its own. The laptop never
+connects to the VMs (decision 22): `up` creates them, the load VM starts the run by itself
+when it boots, and `status` and `fetch` read the bucket.
 
 | Command | Does |
 |---|---|
-| `bench.sh all [options]` | `up`, `wait`, `run`, `fetch`, `report`, then `down`, which **always runs**, even when a step fails (`--keep` skips it, to debug on the machines) |
-| `bench.sh up` | `terraform apply`: the network, the VMs and, if selected, Memorystore |
-| `bench.sh wait` | waits until every machine reports that its set-up is finished |
-| `bench.sh run [options]` | starts the orchestrator on the `load` VM, in a detached session that keeps running if the laptop sleeps or disconnects; it runs layers 1-5 for the selection |
-| `bench.sh status` | shows the run's progress |
-| `bench.sh fetch` | copies the results to the laptop |
-| `bench.sh report` | builds the Performance page tables from the results (needs no cloud) |
-| `bench.sh down` | `terraform destroy`: deletes everything |
+| `bench.sh all [options]` | `up`, waits until the run is finished or failed, `fetch`, then `down`, which **always runs**, even on an error or Ctrl+C (`--keep` skips it) |
+| `bench.sh plan [options]` | shows what `up` would create, without creating anything |
+| `bench.sh up [--source local\|github] [options]` | checks the tools, logins and project; asks before creating anything (`--yes` skips the question); creates the bucket, uploads the code (`--source local`), then the network, the VMs and, if the selection uses it, Memorystore; each run gets its own id and OpenTofu workspace |
+| `bench.sh status` | the VMs' boot progress (from their console output), the run's `status.json` and the end of its `progress.log`, and a warning while Memorystore exists |
+| `bench.sh fetch` | copies the results to `results/cloud/<run id>/` |
+| `bench.sh down` | fetches first; then deletes everything the run created. If the fetch fails, it deletes only the VMs and Memorystore and **keeps the bucket**, so no result is lost |
+| `bench.sh report` | builds the Performance page tables from the results (step 5; needs no cloud) |
+
+`--run ID` picks a run other than the current one. Only the report copies clean
+sessions (committed code, matching versions) from `results/cloud/` into
+`results/0.1.0/`.
 
 **Safety net:** the VMs are created with a **maximum lifetime** (`max_run_duration`, with
 deletion as its action), so Google deletes them by itself even if `down` never runs, for
@@ -400,8 +405,11 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
    `scenarios.json`. Each run gets a resolved JSON run spec, passed to the app as a file
    (`BENCH_SPEC`) and saved with its results.
 8. **One command, `bench.sh all`, runs everything,** and every step can run on its own;
-   `down` always runs at the end, and the VMs also have a maximum lifetime, so they are
-   deleted even if the laptop disconnects.
+   `down` always runs at the end (fetching the results first, and keeping the bucket if
+   that fails), and the VMs also have a maximum lifetime (the estimate x 1.5 plus 2
+   hours, at most 48), so they are deleted even if the laptop disconnects. Since
+   decision 22 there is no separate `run` or `wait` step: the load VM starts the run
+   when it boots.
 9. **The load generators are `wrk` (fixed concurrency: throughput and contention) and
    `wrk2` (fixed rate: the soak and tail latency, without coordinated omission), driven by
    the same Lua scripts,** which vary the client IP, headers, cookies and tokens per

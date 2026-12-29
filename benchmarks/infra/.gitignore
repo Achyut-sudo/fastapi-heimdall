@@ -3,3 +3,6 @@
 *.tfstate.*
 *.tfvars
 crash.log
+*.tfvars.json
+terraform.tfstate.d/
+code.tar.gz

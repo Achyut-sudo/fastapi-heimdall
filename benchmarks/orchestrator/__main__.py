@@ -1,4 +1,5 @@
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -31,6 +32,7 @@ def build_parser() -> argparse.ArgumentParser :
     parser.add_argument("--profile", choices=("full", "half"), default="full", help="full: the catalogue's timing; half: every warm-up and run halved")
     parser.add_argument("--dry-run", action="store_true", help="list the runs and the expected time, and stop")
     parser.add_argument("--verify-only", action="store_true", help="run the behaviour checks only, without load tests")
+    parser.add_argument("--json", action="store_true", help="with --dry-run: print the runs, storages and seconds as JSON")
     parser.add_argument("--target", choices=("local", "cloud"), default=None, help="where to run: local (this machine; its numbers are never published) or cloud (the benchmark VMs)")
     parser.add_argument("--cloud-config", type=Path, default=None, help="cloud: the JSON file naming the control services and the Redis URLs")
     parser.add_argument("--sync", default=None, help="copy the results here after every run: a gs:// bucket path or a local folder")
@@ -56,7 +58,15 @@ def main(argv : list[str] | None = None) -> int :
         print(f"error: {error}", file=sys.stderr)
         return 2
     if args.dry_run :
-        print(describe(runs, skipped, options))
+        if args.json :
+            print(json.dumps({
+                "runs": [run.path for run in runs],
+                "skipped": [{"name": item.name, "reason": item.reason} for item in skipped],
+                "storages": sorted({run.storage for run in runs}),
+                "seconds": sum(run.estimated_seconds(options) for run in runs),
+            }))
+        else :
+            print(describe(runs, skipped, options))
         return 0
     if args.target is None :
         print("error: choose where to run with --target local (or use --dry-run)", file=sys.stderr)

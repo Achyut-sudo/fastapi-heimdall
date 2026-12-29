@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO="$(cd "$HERE/.." && pwd -P)"
+INFRA="$HERE/infra"
+RESULTS="$HERE/results/cloud"
+ZONE="us-central1-a"
+POLL_SECONDS=60
+FORBIDDEN_OPTIONS=(--target --results --sync --cloud-config --dry-run --json)
+
+usage() {
+    cat <<'USAGE'
+usage: bench.sh <command> [options] [selection options]
+
+commands:
+  plan    show what `up` would create, without creating anything
+  up      create the machines; the run starts by itself when they boot
+  status  show the boot progress and the run's progress
+  fetch   copy the results to results/cloud/<run id>/
+  down    fetch the results, then delete everything the run created
+  all     up, wait for the run to end, fetch, then down (down always runs)
+
+options:
+  --source local|github   where the VMs get the code (default: local)
+  --run ID                the run to act on (default: the current one)
+  --keep                  with all: do not run down at the end
+  --yes                   with up and all: do not ask before creating
+
+selection options (passed to the orchestrator): --scenarios, --groups, --storages,
+  --workers, --concurrency, --runs, --duration, --profile, --verify-only
+USAGE
+}
+
+say() { printf '%s\n' "bench.sh: $*"; }
+fail() { printf '%s\n' "bench.sh: error: $*" >&2; exit 1; }
+
+COMMAND="${1:-}"
+[ -n "$COMMAND" ] || { usage; exit 2; }
+shift
+SOURCE_KIND=local
+RUN_ID=""
+KEEP=0
+YES=0
+UP_STARTED=0
+SELECTION=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --source) SOURCE_KIND="${2:-}"; shift 2 ;;
+        --run) RUN_ID="${2:-}"; shift 2 ;;
+        --keep) KEEP=1; shift ;;
+        --yes) YES=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *)
+            for forbidden in "${FORBIDDEN_OPTIONS[@]}"; do
+                [ "$1" != "$forbidden" ] || fail "$1 is set by bench.sh itself"
+            done
+            SELECTION+=("$1"); shift ;;
+    esac
+done
+case "$SOURCE_KIND" in local|github) ;; *) fail "--source must be local or github" ;; esac
+
+if command -v tofu >/dev/null; then TOFU=tofu
+elif command -v terraform >/dev/null; then TOFU=terraform
+else fail "neither tofu nor terraform is installed"; fi
+tf() { "$TOFU" -chdir="$INFRA" "$@"; }
+
+preflight() {
+    for tool in gcloud uv git; do
+        command -v "$tool" >/dev/null || fail "$tool is not installed"
+    done
+    PROJECT="${BENCH_PROJECT:-$(gcloud config get-value project 2>/dev/null)}"
+    [ -n "$PROJECT" ] || fail "no Google Cloud project: set BENCH_PROJECT or run gcloud config set project ID"
+    gcloud auth application-default print-access-token >/dev/null 2>&1 || fail "no application-default login: run gcloud auth application-default login"
+    say "project $PROJECT, zone $ZONE, using $TOFU"
+    [ -d "$INFRA/.terraform" ] || tf init -input=false >/dev/null
+}
+
+selection_json() {
+    (cd "$HERE" && uv run --quiet python -m orchestrator --dry-run --json ${SELECTION[@]+"${SELECTION[@]}"})
+}
+
+json_field() {
+    uv run --quiet --no-project python -c "import json, sys; data = json.load(sys.stdin); print($1)"
+}
+
+workspace_dir() { printf '%s\n' "$INFRA/terraform.tfstate.d/$RUN_ID"; }
+
+select_run() {
+    if [ -z "$RUN_ID" ]; then
+        RUN_ID="$(tf workspace show)"
+    fi
+    [ "$RUN_ID" != "default" ] || fail "no current run: pass --run ID (see the folders in infra/terraform.tfstate.d/)"
+    [ -f "$(workspace_dir)/vars.tfvars.json" ] || fail "no run named $RUN_ID"
+    tf workspace select "$RUN_ID" >/dev/null
+}
+
+bucket() { tf output -raw bucket; }
+
+write_vars() {
+    local selection="$1" storages commit dirty hours args
+    storages="$(json_field '" ".join(data["storages"])' <<<"$selection")"
+    hours="$(json_field 'min(48, int(data["seconds"] * 1.5 / 3600) + 2)' <<<"$selection")"
+    commit="$(git -C "$REPO" rev-parse HEAD)"
+    dirty=false
+    [ -z "$(git -C "$REPO" status --porcelain -- benchmarks)" ] || dirty=true
+    if [ "$SOURCE_KIND" = "github" ]; then
+        git -C "$REPO" fetch --quiet origin
+        [ -n "$(git -C "$REPO" branch -r --contains "$commit")" ] || fail "commit ${commit:0:12} is not on GitHub: push it, or use --source local"
+        [ "$dirty" = false ] || say "warning: the uncommitted changes in benchmarks/ are NOT used with --source github"
+        dirty=false
+    fi
+    args="${SELECTION[*]-}"
+    mkdir -p "$(workspace_dir)"
+    PROJECT="$PROJECT" RUN_ID="$RUN_ID" HOURS="$hours" SOURCE_KIND="$SOURCE_KIND" COMMIT="$commit" DIRTY="$dirty" ARGS="$args" STORAGES="$storages" \
+        uv run --quiet --no-project python - > "$(workspace_dir)/vars.tfvars.json" <<'PY'
+import json, os
+storages = os.environ["STORAGES"].split()
+print(json.dumps({
+    "project": os.environ["PROJECT"],
+    "run_id": os.environ["RUN_ID"],
+    "max_run_hours": int(os.environ["HOURS"]),
+    "source_kind": os.environ["SOURCE_KIND"],
+    "source_commit": os.environ["COMMIT"],
+    "source_dirty": os.environ["DIRTY"] == "true",
+    "orchestrator_args": os.environ["ARGS"],
+    "memorystore": "memorystore" in storages,
+    "memorystore_tls": "memorystore-tls" in storages,
+}, indent=2))
+PY
+    local seconds
+    seconds="$(json_field 'data["seconds"]' <<<"$selection")"
+    say "run $RUN_ID: $(json_field 'len(data["runs"])' <<<"$selection") runs, about $((seconds / 3600)) h $((seconds % 3600 / 60)) min, storages: $storages"
+    say "every VM deletes itself after $hours h; code: $SOURCE_KIND, commit ${commit:0:12}$([ "$dirty" = true ] && echo ' (with uncommitted changes)')"
+}
+
+pack_code() {
+    local archive="$INFRA/code.tar.gz"
+    (cd "$REPO" && git ls-files -z --cached --others --exclude-standard -- benchmarks | tar --null -T - -czf "$archive")
+    say "packed $(tar -tzf "$archive" | wc -l | tr -d ' ') files of benchmarks/ (git-ignored files are never included)" >&2
+    printf '%s\n' "$archive"
+}
+
+cmd_plan() {
+    preflight
+    RUN_ID="plan$(date -u +%H%M%S)"
+    local selection
+    selection="$(selection_json)"
+    write_vars "$selection"
+    tf plan -no-color -input=false -lock=false -var-file="$(workspace_dir)/vars.tfvars.json" | grep -E "^  # |^Plan:" || true
+    rm -rf "$(workspace_dir)"
+}
+
+cmd_up() {
+    preflight
+    RUN_ID="r$(date -u +%y%m%d-%H%M)"
+    local selection answer archive
+    selection="$(selection_json)"
+    [ "$(json_field 'len(data["runs"])' <<<"$selection")" != "0" ] || fail "the selection has no runs"
+    tf workspace new "$RUN_ID" >/dev/null
+    UP_STARTED=1
+    write_vars "$selection"
+    if [ "$YES" = 0 ]; then
+        read -r -p "bench.sh: create 3 VMs$(json_field '" and Memorystore" if any(s.startswith("memorystore") for s in data["storages"]) else ""' <<<"$selection") in $PROJECT now? This costs money (from your credit first). [y/N] " answer
+        [ "$answer" = y ] || [ "$answer" = Y ] || { tf workspace select default >/dev/null; tf workspace delete "$RUN_ID" >/dev/null; rm -rf "$(workspace_dir)"; fail "cancelled; nothing was created"; }
+    fi
+    say "creating the bucket"
+    tf apply -input=false -auto-approve -var-file="$(workspace_dir)/vars.tfvars.json" -target=google_storage_bucket.bench >/dev/null \
+        || fail "creating the bucket failed; run bench.sh down --run $RUN_ID to delete anything created"
+    if [ "$SOURCE_KIND" = "local" ]; then
+        archive="$(pack_code)"
+        gcloud storage cp --quiet "$archive" "gs://$(bucket)/code.tar.gz"
+        rm -f "$archive"
+    fi
+    say "creating the network, the VMs and the rest (Memorystore takes a few minutes)"
+    tf apply -input=false -auto-approve -var-file="$(workspace_dir)/vars.tfvars.json" >/dev/null \
+        || fail "creating the machines failed; run bench.sh down --run $RUN_ID to delete anything created"
+    say "created run $RUN_ID; the VMs are setting themselves up, then the run starts. Watch it with: bench.sh status"
+}
+
+run_state() {
+    gcloud storage cat "gs://$(bucket)/results/status.json" 2>/dev/null | json_field 'data["state"]' 2>/dev/null || echo "booting"
+}
+
+cmd_status() {
+    select_run
+    say "run $RUN_ID, bucket $(bucket)"
+    for role in app redis load; do
+        local line
+        line="$(gcloud compute instances get-serial-port-output "hb-$RUN_ID-$role" --zone "$ZONE" 2>/dev/null | grep -o 'heimdall-bench [0-9T:Z-]* \[[a-z]*\] .*' | tail -1 || true)"
+        printf '  %-6s %s\n' "$role" "${line:-(no boot output yet, or the VM is gone)}"
+    done
+    local memorystore
+    memorystore="$(gcloud redis instances list --region "${ZONE%-*}" --filter="labels.heimdall-bench=$RUN_ID" --format="value(name)" 2>/dev/null | tr '\n' ' ')"
+    [ -z "$memorystore" ] || say "WARNING: Memorystore is running ($memorystore) and has no maximum lifetime: it is billed until bench.sh down deletes it"
+    if gcloud storage cat "gs://$(bucket)/results/status.json" >/dev/null 2>&1; then
+        gcloud storage cat "gs://$(bucket)/results/status.json" | json_field '"  state {state}: {completed} completed, {resumed} resumed, {failed} failed, {skipped} skipped, {checks_failed} with failed checks, of {total}; now {current}".format(**data)'
+        gcloud storage cat "gs://$(bucket)/results/progress.log" 2>/dev/null | tail -8 | sed 's/^/  | /'
+    else
+        say "the run has not started yet"
+    fi
+}
+
+cmd_fetch() {
+    select_run
+    mkdir -p "$RESULTS/$RUN_ID"
+    gcloud storage rsync --recursive --quiet "gs://$(bucket)/results" "$RESULTS/$RUN_ID"
+    say "results in $RESULTS/$RUN_ID"
+}
+
+cmd_down() {
+    select_run
+    local vars
+    vars="$(workspace_dir)/vars.tfvars.json"
+    if (cmd_fetch); then
+        say "deleting everything run $RUN_ID created"
+        tf destroy -input=false -auto-approve -var-file="$vars" >/dev/null
+        cp "$vars" "$RESULTS/$RUN_ID/vars.tfvars.json" 2>/dev/null || true
+        tf workspace select default >/dev/null
+        tf workspace delete "$RUN_ID" >/dev/null
+        rm -rf "$(workspace_dir)"
+        say "deleted; nothing of run $RUN_ID is left in the project"
+    else
+        say "the results could not be fetched, so the bucket is KEPT; deleting the VMs and Memorystore only"
+        tf destroy -input=false -auto-approve -var-file="$vars" -target=google_compute_instance.bench -target=google_redis_instance.plain -target=google_redis_instance.tls >/dev/null
+        fail "run bench.sh fetch --run $RUN_ID, then bench.sh down --run $RUN_ID, to finish"
+    fi
+}
+
+cmd_all() {
+    if [ "$KEEP" = 0 ]; then
+        trap 'if [ "$UP_STARTED" = 1 ]; then say "running down"; cmd_down; fi' EXIT
+    fi
+    cmd_up
+    local state
+    while :; do
+        state="$(run_state)"
+        case "$state" in
+            finished|failed) say "the run is $state"; break ;;
+        esac
+        sleep "$POLL_SECONDS"
+        cmd_status | tail -3 || true
+    done
+}
+
+case "$COMMAND" in
+    plan) cmd_plan ;;
+    up) cmd_up ;;
+    status) cmd_status ;;
+    fetch) cmd_fetch ;;
+    down) cmd_down ;;
+    all) cmd_all ;;
+    -h|--help|help) usage ;;
+    *) usage; exit 2 ;;
+esac

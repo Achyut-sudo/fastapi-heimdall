@@ -168,3 +168,12 @@ def test_the_soak_measures_limited_only():
     assert runs[0].estimated_seconds(Options()) == 5 + 30 + 30 + 9 * 300 + 65
     other, _ = expand(SCENARIOS, Options(scenarios=("cost/check/allowed",), storages=("redis",), workers=(1,), concurrency=(1,)))
     assert other[0].targets == ("limited", "baseline")
+
+
+def test_the_dry_run_as_json(capsys):
+    import json
+    assert cli.main(["--scenarios", "cost/check/rejected", "--storages", "redis,memorystore", "--dry-run", "--json"]) == 0
+    found = json.loads(capsys.readouterr().out)
+    assert found["storages"] == ["memorystore", "redis"]
+    assert found["runs"] == ["cost/check/rejected/redis/w1-c1", "cost/check/rejected/redis/w1-c50", "cost/check/rejected/memorystore/w1-c1", "cost/check/rejected/memorystore/w1-c50"]
+    assert found["seconds"] > 0 and found["skipped"] == []
