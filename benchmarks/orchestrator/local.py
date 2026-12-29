@@ -65,7 +65,7 @@ class LocalTarget(Target) :
             time.sleep(0.1)
         raise TargetError(f"the {REDIS_CONTAINER} container did not answer PING")
 
-    def break_redis(self, kind : str) -> None :
+    def break_redis(self, kind : str, storage : str = "redis") -> None :
         match kind :
             case "stop" :
                 _docker("stop", "-t", "1", REDIS_CONTAINER)
@@ -74,7 +74,7 @@ class LocalTarget(Target) :
             case _ :
                 raise TargetError(f"the local target cannot cause a {kind!r} outage")
 
-    def restore_redis(self, kind : str) -> None :
+    def restore_redis(self, kind : str, storage : str = "redis") -> None :
         match kind :
             case "stop" :
                 self.start_redis()

@@ -35,7 +35,7 @@ class FakeRole:
 @pytest.fixture
 def server():
     role = FakeRole()
-    httpd = serve(role, "127.0.0.1", 0)
+    httpd = serve(role, "127.0.0.1", 0, None)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     yield role, f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -109,11 +109,12 @@ def test_the_redis_role_runs_the_right_commands(monkeypatch):
     role.restore({"kind": "stop"})
     role.break_({"kind": "freeze"})
     role.restore({"kind": "freeze"})
+    show = ("/usr/bin/systemctl", "show", "--property", "MainPID", "--value", "redis-server")
     assert commands == [
-        ("systemctl", "stop", "redis-server"),
-        ("systemctl", "start", "redis-server"), ("wait",),
-        ("systemctl", "show", "--property", "MainPID", "--value", "redis-server"), ("kill", "-STOP", "4242"),
-        ("systemctl", "show", "--property", "MainPID", "--value", "redis-server"), ("kill", "-CONT", "4242"), ("wait",),
+        ("sudo", "-n", "/usr/bin/systemctl", "stop", "redis-server"),
+        ("sudo", "-n", "/usr/bin/systemctl", "start", "redis-server"), ("wait",),
+        show, ("sudo", "-n", "-u", "redis", "/usr/bin/kill", "-STOP", "4242"),
+        show, ("sudo", "-n", "-u", "redis", "/usr/bin/kill", "-CONT", "4242"), ("wait",),
     ]
 
 
@@ -136,8 +137,10 @@ def test_the_cloud_target_reports_what_the_service_answered(server):
     target = CloudTarget(CONFIG | {"redis_control": base})
     with pytest.raises(TargetError, match="answered 404"):
         target.break_redis("stop")
-    with pytest.raises(TargetError, match="cannot cause a 'failover' outage yet"):
-        target.break_redis("failover")
+    with pytest.raises(TargetError, match="no Memorystore instance for memorystore"):
+        target.break_redis("failover", "memorystore")
+    with pytest.raises(TargetError, match="a stop outage needs our own Redis"):
+        target.break_redis("stop", "memorystore")
     with pytest.raises(TargetError, match="failed"):
         CloudTarget(CONFIG).restore_redis("stop")
 
@@ -166,3 +169,67 @@ def test_the_status_file_shows_progress(tmp_path):
     runner.write_status(tmp_path, "running", outcome, 5, "c")
     status = json.loads((tmp_path / "status.json").read_text())
     assert {key: status[key] for key in ("state", "total", "completed", "failed", "current")} == {"state": "running", "total": 5, "completed": 1, "failed": 1, "current": "c"}
+
+
+def test_a_failover_is_started_then_waited_for(monkeypatch):
+    calls = []
+    answers = iter([
+        {"name": "projects/p/locations/r/operations/op1"},
+        {"done": False},
+        {"done": True},
+        {"state": "UPDATING"},
+        {"state": "READY"},
+    ])
+
+    def google(self, path, body=None):
+        calls.append((path, body))
+        return next(answers)
+
+    monkeypatch.setattr(CloudTarget, "_google", google)
+    monkeypatch.setattr("orchestrator.cloud.time.sleep", lambda seconds: None)
+    target = CloudTarget(CONFIG | {"memorystore_instances": {"memorystore": "projects/p/locations/r/instances/i"}})
+    target.break_redis("failover", "memorystore")
+    target.restore_redis("failover", "memorystore")
+    assert calls == [
+        ("projects/p/locations/r/instances/i:failover", {"dataProtectionMode": "LIMITED_DATA_LOSS"}),
+        ("projects/p/locations/r/operations/op1", None),
+        ("projects/p/locations/r/operations/op1", None),
+        ("projects/p/locations/r/instances/i", None),
+        ("projects/p/locations/r/instances/i", None),
+    ]
+
+
+def test_a_failed_failover_is_reported(monkeypatch):
+    answers = iter([{"name": "op"}, {"done": True, "error": {"message": "nope"}}])
+    monkeypatch.setattr(CloudTarget, "_google", lambda self, path, body=None: next(answers))
+    target = CloudTarget(CONFIG | {"memorystore_instances": {"memorystore": "i"}})
+    target.break_redis("failover", "memorystore")
+    with pytest.raises(TargetError, match="the failover failed"):
+        target.restore_redis("failover", "memorystore")
+
+
+def test_with_a_token_every_call_needs_it():
+    role = FakeRole()
+    httpd = serve(role, "127.0.0.1", 0, "s3cret-token")
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        assert _request(f"{base}/health") == (401, {"error": "a valid token is required"})
+        assert _request(f"{base}/echo", {"a": 1})[0] == 401 and role.calls == []
+        target = CloudTarget(CONFIG | {"app_control": base, "redis_control": base, "control_token": "wrong"})
+        with pytest.raises(TargetError, match="answered 401"):
+            target._control(f"{base}/health")
+        target = CloudTarget(CONFIG | {"app_control": base, "redis_control": base, "control_token": "s3cret-token"})
+        assert target._control(f"{base}/health") == {"role": "fake"}
+        assert target._control(f"{base}/echo", {"a": 1}) == {"got": {"a": 1}} and role.calls == [{"a": 1}]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_the_control_service_refuses_to_start_without_a_token(monkeypatch):
+    from control import __main__ as control_main
+    monkeypatch.delenv("HEIMDALL_CONTROL_TOKEN", raising=False)
+    with pytest.raises(SystemExit):
+        control_main.main(["--role", "app", "--listen", "127.0.0.1:0", "--app-host", "127.0.0.1", "--trusted-proxy", "127.0.0.1"])

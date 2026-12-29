@@ -1,4 +1,5 @@
 import argparse
+import os
 from pathlib import Path
 
 from control.service import AppRole, RedisRole, serve
@@ -14,6 +15,7 @@ def main(argv : list[str] | None = None) -> None :
     parser.add_argument("--work", type=Path, default=Path("/var/lib/heimdall-bench"), help="app: where the spec and the app's errors are written")
     parser.add_argument("--redis-backend", help="redis: systemd:<service> or docker:<container>")
     parser.add_argument("--redis-url", help="redis: the URL to check that Redis answers after a restore")
+    parser.add_argument("--allow-no-token", action="store_true", help="accept calls without a token (local testing only)")
     args = parser.parse_args(argv)
     if args.role == "app" :
         if not args.app_host or not args.trusted_proxy :
@@ -23,8 +25,11 @@ def main(argv : list[str] | None = None) -> None :
         if not args.redis_backend or not args.redis_url :
             parser.error("--role redis needs --redis-backend and --redis-url")
         role = RedisRole(args.redis_backend, args.redis_url)
+    token = os.environ.get("HEIMDALL_CONTROL_TOKEN") or None
+    if token is None and not args.allow_no_token :
+        parser.error("set HEIMDALL_CONTROL_TOKEN, or pass --allow-no-token for local testing")
     host, _, port = args.listen.rpartition(":")
-    server = serve(role, host, int(port))
+    server = serve(role, host, int(port), token)
     try :
         server.serve_forever()
     finally :

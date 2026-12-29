@@ -1,3 +1,4 @@
+import hmac
 import json
 import subprocess
 import sys
@@ -115,7 +116,7 @@ class RedisRole :
         return completed.stdout.strip()
 
     def _main_pid(self) -> str :
-        pid = self._run("systemctl", "show", "--property", "MainPID", "--value", self.name)
+        pid = self._run("/usr/bin/systemctl", "show", "--property", "MainPID", "--value", self.name)
         if not pid.isdigit() or pid == "0" :
             raise RuntimeError(f"{self.name} has no running process")
         return pid
@@ -142,9 +143,9 @@ class RedisRole :
         with self._lock :
             if self.kind == "systemd" :
                 if kind == "stop" :
-                    self._run("systemctl", "stop", self.name)
+                    self._run("sudo", "-n", "/usr/bin/systemctl", "stop", self.name)
                 else :
-                    self._run("kill", "-STOP", self._main_pid())
+                    self._run("sudo", "-n", "-u", "redis", "/usr/bin/kill", "-STOP", self._main_pid())
             else :
                 self._run("docker", "stop", "-t", "1", self.name) if kind == "stop" else self._run("docker", "pause", self.name)
         return {"broken": kind}
@@ -154,9 +155,9 @@ class RedisRole :
         with self._lock :
             if self.kind == "systemd" :
                 if kind == "stop" :
-                    self._run("systemctl", "start", self.name)
+                    self._run("sudo", "-n", "/usr/bin/systemctl", "start", self.name)
                 else :
-                    self._run("kill", "-CONT", self._main_pid())
+                    self._run("sudo", "-n", "-u", "redis", "/usr/bin/kill", "-CONT", self._main_pid())
             else :
                 self._run("docker", "start", self.name) if kind == "stop" else self._run("docker", "unpause", self.name)
             self._wait_for_redis()
@@ -166,8 +167,9 @@ class RedisRole :
         return {("POST", "/redis/break"): self.break_, ("POST", "/redis/restore"): self.restore}
 
 
-def make_handler(role) :
+def make_handler(role, token : str | None) :
     routes = {("GET", "/health"): lambda : {"role": role.role}, **role.routes()}
+    expected = f"Bearer {token}".encode() if token else None
 
     class Handler(BaseHTTPRequestHandler) :
 
@@ -180,6 +182,9 @@ def make_handler(role) :
             self.wfile.write(body)
 
         def _handle(self, method : str) -> None :
+            if expected is not None and not hmac.compare_digest(self.headers.get("authorization", "").encode(), expected) :
+                self._answer(401, {"error": "a valid token is required"})
+                return
             route = routes.get((method, self.path))
             if route is None :
                 self._answer(404, {"error": f"no {method} {self.path}"})
@@ -212,5 +217,5 @@ def make_handler(role) :
     return Handler
 
 
-def serve(role, host : str, port : int) -> ThreadingHTTPServer :
-    return ThreadingHTTPServer((host, port), make_handler(role))
+def serve(role, host : str, port : int, token : str | None) -> ThreadingHTTPServer :
+    return ThreadingHTTPServer((host, port), make_handler(role, token))

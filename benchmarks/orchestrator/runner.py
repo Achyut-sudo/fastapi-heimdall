@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.main import REDIS_POOL
+from app.main import REDIS_POOL, LibraryMismatchError
 from loadgen import settings
 from orchestrator import burst, checks, environment
 from orchestrator.collect import Sampler
@@ -187,11 +187,11 @@ def _outage(context : dict) -> None :
         if timing["warmup_seconds"] > 0 :
             _load(target, run, context["base_url"], lua, timing["warmup_seconds"], None)
         _describe(name, "before", _load(target, run, context["base_url"], lua, timing["run_seconds"], directory / name / "before.json"))
-        target.break_redis(run.outage)
+        target.break_redis(run.outage, run.storage)
         try :
             _describe(name, f"during ({run.outage})", _load(target, run, context["base_url"], lua, timing["run_seconds"], directory / name / "during.json"))
         finally :
-            target.restore_redis(run.outage)
+            target.restore_redis(run.outage, run.storage)
         _describe(name, "recovery", _load(target, run, context["base_url"], lua, RECOVERY_SECONDS, directory / name / "recovery.json"))
         _describe(name, "after", _load(target, run, context["base_url"], lua, timing["run_seconds"], directory / name / "after.json"))
         if name == "limited" :
@@ -288,7 +288,11 @@ def prepare(runnable : list[Run], target, session_directory : Path, outcome : Ou
         outcome.layers_failed += [("layer 1", problem) for problem in found["problems"]]
         return False
     _log(f"layer 2: the library's test suite from tag v{library_version}")
-    suite = environment.run_suite(library_version, target, uses_redis, session_directory)
+    try :
+        suite = environment.run_suite(library_version, target, uses_redis, session_directory)
+    except LibraryMismatchError as error :
+        outcome.layers_failed.append(("layer 2", str(error)))
+        return False
     (session_directory / "suite.json").write_text(json.dumps(suite, indent=2))
     _log(f"  commit {suite['commit'][:12]}: {suite['counts']} in {suite['seconds']} s; imported from {suite['imported_from']}")
     if suite["returncode"] != 0 or suite["imported_from"] is None :

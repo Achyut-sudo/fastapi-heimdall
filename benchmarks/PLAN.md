@@ -378,7 +378,10 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
    when a selected scenario uses it, the Memorystore instance, and
    one `terraform destroy` removes exactly those resources, even after a failed run, so
    no machine is left running and billing. Each VM installs its software with a start-up
-   script. The Terraform state file is never committed.
+   script. The Terraform state file is never committed. The files are plain Terraform,
+   which OpenTofu (the open-source fork, `tofu`) runs unchanged; `bench.sh` uses `tofu`
+   when it is installed and `terraform` otherwise. OpenTofu is the one installed here,
+   since Homebrew no longer ships Terraform itself.
 2. **The Performance page goes live with the phase 1 results.** The comparison with other
    libraries (phase 2) is added to it later.
 3. **The region is `us-central1` and the zone `us-central1-a`;** the project is set

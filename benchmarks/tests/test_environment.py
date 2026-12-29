@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -113,3 +114,21 @@ def test_a_redis_password_is_never_recorded():
     assert environment._without_password("redis://:s3cret@10.0.0.3:6379/0") == "redis://:***@10.0.0.3:6379/0"
     assert environment._without_password("rediss://user:s3cret@host:6378/0") == "rediss://user:***@host:6378/0"
     assert environment._without_password("redis://10.0.0.3:6379/0") == "redis://10.0.0.3:6379/0"
+
+
+def test_layer_2_refuses_a_tag_that_is_not_the_release(tmp_path, monkeypatch):
+    from app.main import LibraryMismatchError
+    assert environment.RELEASE_COMMITS["0.1.0"] == "01057ca8d13a3ee8da43abb6d5946b7b09415511"
+    real_run = subprocess.run
+
+    def fake_run(command, **options):
+        if command[:2] == ["git", "clone"]:
+            (Path(command[-1]) / "tests").mkdir(parents=True)
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:3] == ["git", "-C", command[2]] and command[3:] == ["rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(command, 0, "1111111111111111111111111111111111111111\n", "")
+        return real_run(command, **options)
+
+    monkeypatch.setattr(environment.subprocess, "run", fake_run)
+    with pytest.raises(LibraryMismatchError, match="tag v0.1.0 points to 1111111111111111111111111111111111111111, not the release commit 01057ca"):
+        environment.fetch_tests("0.1.0", tmp_path)

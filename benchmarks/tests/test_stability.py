@@ -214,10 +214,10 @@ def test_the_keys_are_counted_right_after_the_limited_target(tmp_path, monkeypat
         def app_pid(self):
             return 7
 
-        def break_redis(self, kind):
+        def break_redis(self, kind, storage="redis"):
             events.append("break")
 
-        def restore_redis(self, kind):
+        def restore_redis(self, kind, storage="redis"):
             events.append("restore")
 
     def load(target, run, base_url, lua, seconds, result, **options):

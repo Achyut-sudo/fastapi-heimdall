@@ -16,6 +16,7 @@ BENCHMARKS = Path(__file__).resolve().parent.parent
 REPOSITORY = "https://github.com/Achyut-sudo/fastapi-heimdall.git"
 PACKAGES = ("fastapi-heimdall", "fastapi", "starlette", "pydantic", "redis", "uvicorn", "httpx", "pytest")
 SUITE_REDIS_DB = 14
+RELEASE_COMMITS = {"0.1.0": "01057ca8d13a3ee8da43abb6d5946b7b09415511"}
 _SUMMARY = re.compile(r"(\d+) (passed|failed|skipped|errors?|xfailed|xpassed|deselected)")
 
 LOCATION_PLUGIN = '''import os
@@ -97,6 +98,9 @@ def fetch_tests(library_version : str, destination : Path) -> str :
             check=True, capture_output=True, text=True,
         )
         commit = subprocess.run(["git", "-C", clone, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        expected = RELEASE_COMMITS.get(library_version)
+        if commit != expected :
+            raise LibraryMismatchError(f"tag v{library_version} points to {commit}, not the release commit {expected}")
         shutil.copytree(Path(clone) / "tests", destination / "tests")
     return commit
 
