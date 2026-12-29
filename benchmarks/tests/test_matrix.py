@@ -177,3 +177,18 @@ def test_the_dry_run_as_json(capsys):
     assert found["storages"] == ["memorystore", "redis"]
     assert found["runs"] == ["cost/check/rejected/redis/w1-c1", "cost/check/rejected/redis/w1-c50", "cost/check/rejected/memorystore/w1-c1", "cost/check/rejected/memorystore/w1-c50"]
     assert found["seconds"] > 0 and found["skipped"] == []
+
+
+def test_short_rate_runs_are_skipped_with_the_reason():
+    found, skipped = paths(Options(scenarios=("load/rate/near-saturation",), storages=("redis",), workers=(1,), duration=10))
+    assert found == []
+    assert skipped[0].reason == "rate runs need at least 30 s each (wrk2 calibrates for its first ~10 s); the selection gives 10 s"
+    found, skipped = paths(Options(scenarios=("load/rate/near-saturation",), storages=("redis",), workers=(1,), duration=30))
+    assert len(found) == 3 and skipped == []
+    found, _ = paths(Options(scenarios=("load/rate/near-saturation",), storages=("redis",), workers=(1,), profile="half"))
+    assert len(found) == 3
+
+
+def test_the_soak_is_not_affected_by_the_rate_minimum():
+    found, skipped = paths(Options(scenarios=("stability/soak/steady",), storages=("redis",), duration=10))
+    assert found == ["stability/soak/steady/redis/w4-r50"] and skipped == []

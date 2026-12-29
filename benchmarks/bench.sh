@@ -7,6 +7,7 @@ INFRA="$HERE/infra"
 RESULTS="$HERE/results/cloud"
 ZONE="us-central1-a"
 POLL_SECONDS=60
+BOOT_TIMEOUT_SECONDS=2700
 FORBIDDEN_OPTIONS=(--target --results --sync --cloud-config --dry-run --json)
 
 usage() {
@@ -197,13 +198,19 @@ cmd_status() {
         gcloud storage cat "gs://$(bucket)/results/status.json" | json_field '"  state {state}: {completed} completed, {resumed} resumed, {failed} failed, {skipped} skipped, {checks_failed} with failed checks, of {total}; now {current}".format(**data)'
         gcloud storage cat "gs://$(bucket)/results/progress.log" 2>/dev/null | tail -8 | sed 's/^/  | /'
     else
-        say "the run has not started yet"
+        say "the bucket has no progress yet; the orchestrator's latest console lines:"
+        gcloud compute instances get-serial-port-output "hb-$RUN_ID-load" --zone "$ZONE" 2>/dev/null \
+            | grep -E '^[0-9]{2}:[0-9]{2}:[0-9]{2}  |Traceback|Error' | tail -8 | sed 's/^/  | /' || true
     fi
 }
 
 cmd_fetch() {
     select_run
     mkdir -p "$RESULTS/$RUN_ID"
+    if ! gcloud storage ls "gs://$(bucket)/results/" >/dev/null 2>&1; then
+        say "the run produced no results yet; nothing to fetch"
+        return 0
+    fi
     gcloud storage rsync --recursive --quiet "gs://$(bucket)/results" "$RESULTS/$RUN_ID"
     say "results in $RESULTS/$RUN_ID"
 }
@@ -232,11 +239,16 @@ cmd_all() {
         trap 'if [ "$UP_STARTED" = 1 ]; then say "running down"; cmd_down; fi' EXIT
     fi
     cmd_up
-    local state
+    local state started=$SECONDS
     while :; do
         state="$(run_state)"
         case "$state" in
             finished|failed) say "the run is $state"; break ;;
+            booting)
+                if [ $((SECONDS - started)) -gt "$BOOT_TIMEOUT_SECONDS" ]; then
+                    say "the run has not started $((BOOT_TIMEOUT_SECONDS / 60)) minutes after the machines were created; giving up"
+                    break
+                fi ;;
         esac
         sleep "$POLL_SECONDS"
         cmd_status | tail -3 || true

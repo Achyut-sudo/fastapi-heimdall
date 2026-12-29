@@ -1,6 +1,6 @@
 if [ ! -f "$STATE/redis-installed" ]; then
     step "installing Redis"
-    apt-get install -y -q redis-server
+    "${APT[@]}" install redis-server
     cat > /etc/redis/heimdall-bench.conf <<REDIS
 bind $REDIS_IP 127.0.0.1
 protected-mode no

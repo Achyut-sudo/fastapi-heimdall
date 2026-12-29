@@ -155,13 +155,69 @@ def test_the_results_are_copied_to_a_folder(tmp_path):
     assert make_sync(None) is None
 
 
-def test_the_results_go_to_a_bucket_with_gcloud(tmp_path, monkeypatch):
+class FakeGoogle:
+    def __init__(self, fail_upload=False):
+        self.requests = []
+        self.fail_upload = fail_upload
+
+    def __call__(self, request, timeout):
+        import io
+        self.requests.append(request)
+        if request.full_url.startswith("http://metadata.google.internal"):
+            assert request.get_header("Metadata-flavor") == "Google"
+            body = json.dumps({"access_token": "tok-123", "expires_in": 3600}).encode()
+        else:
+            if self.fail_upload:
+                raise urllib.error.URLError("denied")
+            body = b"{}"
+
+        class Response(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        return Response(body)
+
+
+def test_results_go_to_the_bucket_through_the_storage_api(tmp_path):
+    from orchestrator.sync import BucketUploader
+    (tmp_path / "cost").mkdir()
+    (tmp_path / "status.json").write_text("{}")
+    (tmp_path / "cost" / "run 1.json").write_text("{}")
+    google = FakeGoogle()
+    upload = BucketUploader("gs://bench-bucket/results", opener=google)
+    assert upload(tmp_path) is None
+    uploads = [request for request in google.requests if "storage.googleapis.com" in request.full_url]
+    assert [request.full_url for request in uploads] == [
+        "https://storage.googleapis.com/upload/storage/v1/b/bench-bucket/o?uploadType=media&name=results%2Fcost%2Frun%201.json",
+        "https://storage.googleapis.com/upload/storage/v1/b/bench-bucket/o?uploadType=media&name=results%2Fstatus.json",
+    ]
+    assert all(request.get_header("Authorization") == "Bearer tok-123" for request in uploads)
+    assert len([request for request in google.requests if "metadata" in request.full_url]) == 1
+    google.requests.clear()
+    assert upload(tmp_path) is None and google.requests == []
+    (tmp_path / "status.json").write_text('{"state": "running"}')
+    assert upload(tmp_path) is None
+    assert [request.full_url.rsplit("name=", 1)[1] for request in google.requests] == ["results%2Fstatus.json"]
+
+
+def test_a_failed_upload_is_reported_and_retried_next_time(tmp_path):
+    from orchestrator.sync import BucketUploader
+    (tmp_path / "status.json").write_text("{}")
+    upload = BucketUploader("gs://bench-bucket/results", opener=FakeGoogle(fail_upload=True))
+    assert upload(tmp_path).startswith("URLError")
+    upload.opener = FakeGoogle()
+    assert upload(tmp_path) is None
+
+
+def test_the_uploader_never_needs_gcloud(tmp_path, monkeypatch):
     import subprocess
-    seen = []
-    monkeypatch.setattr(subprocess, "run", lambda command, **options: seen.append(command) or subprocess.CompletedProcess(command, 1, "", "denied"))
-    problem = make_sync("gs://bench-bucket/results")(tmp_path)
-    assert seen == [["gcloud", "storage", "rsync", "--recursive", str(tmp_path), "gs://bench-bucket/results"]]
-    assert problem == "gcloud storage rsync failed: denied"
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("gcloud was called")))
+    (tmp_path / "status.json").write_text("{}")
+    from orchestrator.sync import BucketUploader
+    assert BucketUploader("gs://b/results", opener=FakeGoogle())(tmp_path) is None
 
 
 def test_the_status_file_shows_progress(tmp_path):

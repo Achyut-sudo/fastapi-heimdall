@@ -9,6 +9,7 @@ EXPIRY_WAIT_SECONDS = 65
 RECOVERY_SECONDS = 5
 RESTORE_SECONDS = 10
 BURST_SECONDS = 1.5
+MIN_RATE_SECONDS = 30
 PROFILES = {"full": 1.0, "half": 0.5}
 
 
@@ -153,6 +154,11 @@ def expand(scenarios : dict[str, dict], options : Options) -> tuple[list[Run], l
             continue
         timeouts = scenario.get("socket_timeouts", [None])
         excluded = {(entry["storage"], entry["workers"]): entry["reason"] for entry in scenario.get("exclude", [])}
+        if scenario["tool"] == "wrk2" and "duration_minutes" not in scenario :
+            seconds = Run(scenario, name, "memory", 1, loads[0] if loads else ("rate", 0.0), scenario["phases"][0], None).timing(options)["run_seconds"]
+            if seconds < MIN_RATE_SECONDS :
+                skipped.append(Skipped(name, f"rate runs need at least {MIN_RATE_SECONDS} s each (wrk2 calibrates for its first ~10 s); the selection gives {seconds} s"))
+                continue
         for storage in storages :
             for worker_count in workers :
                 if (storage, worker_count) in excluded :

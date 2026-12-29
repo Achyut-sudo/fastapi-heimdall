@@ -51,6 +51,7 @@ step "starting the orchestrator: ${ARGS[*]}"
 systemd-run --unit heimdall-orchestrator --collect \
     --uid "$SERVICE_USER" --gid "$SERVICE_USER" \
     --property WorkingDirectory="$BENCH" --property LimitNOFILE=1048576 --property NoNewPrivileges=yes \
+    --property StandardOutput=journal+console --property StandardError=journal+console \
     --setenv PATH="/usr/local/bin:/usr/bin:/bin:/snap/bin" \
     --setenv HOME="$STATE/home" --setenv CLOUDSDK_CONFIG="$STATE/home/gcloud" \
     "$BENCH/.venv/bin/python" -m orchestrator --target cloud --cloud-config "$CONFIG/cloud.json" \

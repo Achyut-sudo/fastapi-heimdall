@@ -1,5 +1,5 @@
 #!/bin/bash
-set -euo pipefail
+set -Eeuo pipefail
 export PATH="$PATH:/snap/bin"
 exec > >(tee -a /var/log/heimdall-bench.log) 2>&1
 
@@ -29,6 +29,18 @@ REDIS_IP="$(attr hb-redis-ip)"
 LOAD_IP="$(attr hb-load-ip)"
 mkdir -p "$STATE" "$CONFIG"
 
+boot_failed() {
+    step "FAILED at line $1 (exit $2); see /var/log/heimdall-bench.log"
+    if [ "$ROLE" = "load" ]; then
+        printf '{"state": "failed", "reason": "the load VM set-up failed at line %s (exit %s)", "total": 0, "completed": 0, "resumed": 0, "failed": 0, "skipped": 0, "checks_failed": 0, "layers_failed": 1, "current": null}\n' "$1" "$2" \
+            | gcloud storage cp - "gs://$BUCKET/results/status.json" || true
+    fi
+}
+trap 'boot_failed "$LINENO" "$?"' ERR
+
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1
+APT=(apt-get -y -q -o DPkg::Lock::Timeout=600)
+
 if [ ! -f "$STATE/installed" ]; then
     step "tuning the kernel for many connections"
     cat > /etc/sysctl.d/90-heimdall-bench.conf <<'SYSCTL'
@@ -41,9 +53,8 @@ SYSCTL
     sysctl --system >/dev/null
 
     step "installing the system packages"
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -q
-    apt-get install -y -q build-essential git curl unzip libssl-dev zlib1g-dev
+    "${APT[@]}" update
+    "${APT[@]}" install build-essential git curl unzip libssl-dev zlib1g-dev
 
     step "creating the unprivileged $SERVICE_USER user"
     id -u "$SERVICE_USER" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
@@ -67,7 +78,7 @@ SYSCTL
     fi
 
     step "installing Python 3.14 and the locked packages"
-    export UV_PYTHON_INSTALL_DIR=/opt/uv-python UV_CACHE_DIR=/var/cache/uv
+    export UV_PYTHON_INSTALL_DIR=/opt/uv-python UV_CACHE_DIR=/var/cache/uv UV_PYTHON=3.14
     (cd "$BENCH" && uv sync --frozen)
     chmod -R a+rX "$SOURCE" /opt/uv-python
     touch "$STATE/installed"

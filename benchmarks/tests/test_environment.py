@@ -132,3 +132,14 @@ def test_layer_2_refuses_a_tag_that_is_not_the_release(tmp_path, monkeypatch):
     monkeypatch.setattr(environment.subprocess, "run", fake_run)
     with pytest.raises(LibraryMismatchError, match="tag v0.1.0 points to 1111111111111111111111111111111111111111, not the release commit 01057ca"):
         environment.fetch_tests("0.1.0", tmp_path)
+
+
+def test_the_environment_refuses_another_python(monkeypatch):
+    monkeypatch.setattr(environment.platform, "python_version", lambda: "3.15.1")
+    found = environment.record("0.1.0", Target(), set(), False)
+    assert "Python 3.15.1 is running, but the benchmark uses Python 3.14 (benchmarks/.python-version)" in found["problems"]
+
+
+def test_the_vms_pin_the_same_python():
+    assert environment.PYTHON == "3.14"
+    assert f"UV_PYTHON={environment.PYTHON}" in (environment.BENCHMARKS / "infra" / "scripts" / "common.sh").read_text()

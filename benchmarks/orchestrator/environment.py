@@ -14,6 +14,7 @@ from app.main import LibraryMismatchError, check_library
 
 BENCHMARKS = Path(__file__).resolve().parent.parent
 REPOSITORY = "https://github.com/Achyut-sudo/fastapi-heimdall.git"
+PYTHON = "3.14"
 PACKAGES = ("fastapi-heimdall", "fastapi", "starlette", "pydantic", "redis", "uvicorn", "httpx", "pytest")
 SUITE_REDIS_DB = 14
 RELEASE_COMMITS = {"0.1.0": "01057ca8d13a3ee8da43abb6d5946b7b09415511"}
@@ -45,6 +46,8 @@ def _first_line(command : list[str]) -> str | None :
 
 def record(library_version : str, target, tools : set[str], uses_redis : bool, storages : set[str] | None = None) -> dict :
     problems = []
+    if not platform.python_version().startswith(f"{PYTHON}.") :
+        problems.append(f"Python {platform.python_version()} is running, but the benchmark uses Python {PYTHON} (benchmarks/.python-version)")
     try :
         check_library(library_version)
     except LibraryMismatchError as error :
