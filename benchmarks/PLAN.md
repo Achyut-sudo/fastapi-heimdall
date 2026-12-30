@@ -526,6 +526,13 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
     counted and reported, but do not fail the check. An answer with no status line at
     all still fails it, since its decision is unknown. Each burst also records both
     machines' TCP counters and the app's new log lines.
+25. **A Memorystore failover is measured for its whole length,** in 5-second slices of
+    load until Google reports it done (a timeline, and their total), because the switch
+    is a short blip at an unpredictable moment of a minute or more, not a fixed outage.
+    The checks judge what the library controls: with `FAIL_CLOSED` every answer is 200
+    or 503, with `FAIL_OPEN` every answer is 200, never another error, a socket error
+    or a hang; how many requests were refused, and for how long, is measured and
+    reported, since that is Google's behaviour.
 
 ## Open questions
 

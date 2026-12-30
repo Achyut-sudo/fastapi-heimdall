@@ -363,3 +363,76 @@ def test_stalled_answers_do_not_fail_exactness_but_are_reported(tmp_path):
     bursts[2] = {"size": 1000, "statuses": {"200": 99, "429": 894, "TimeoutError:no-answer": 7}, "stalled": 0, "send_spread_ms": 5}
     _write(tmp_path / "limited" / "bursts.json", bursts)
     assert _after(_context(tmp_path, run) | {"options": Options(burst_repeat=3)}, "exactly-limit-allowed-per-burst").status == "FAIL"
+
+
+def test_a_failover_is_measured_in_slices_until_it_is_done(tmp_path, monkeypatch):
+    events = []
+    results = iter([{"200": 1000}, {"200": 400, "503": 600}, {"200": 1000}])
+
+    class Target:
+        checks = iter([False, False, True])
+
+        def app_pid(self):
+            return 7
+
+        def break_redis(self, kind, storage="redis"):
+            events.append(("break", kind, storage))
+
+        def restore_redis(self, kind, storage="redis"):
+            events.append(("restore", kind, storage))
+
+        def failover_done(self):
+            return next(self.checks)
+
+    def load(target, run, base_url, lua, seconds, result, **options):
+        if result is None:
+            return None
+        statuses = {"200": 0, "401": 0, "429": 0, "503": 0, "other": 0} | (next(results) if result.name.startswith("during-") else {"200": 1000})
+        data = {"duration_us": seconds * 1_000_000, "requests": sum(statuses.values()), "requests_per_second": 1.0,
+                "errors": {"connect": 0, "read": 0, "write": 0, "status": 0, "timeout": 0}, "statuses": statuses,
+                "latency": {"p50_us": 1, "p99_us": 2 if result.name != "during-002.json" else 9}}
+        result.write_text(json.dumps(data))
+        events.append(result.name)
+        return data
+
+    monkeypatch.setattr(runner, "_load", load)
+    monkeypatch.setattr(runner, "count_keys", lambda target, prefix, storage="redis": 5)
+    run = _run("stability/outage/fail-closed", "memorystore", socket_timeout=0.5, outage="failover")
+    context = {"run": run, "timing": run.timing(Options(runs=1, duration=10)), "directory": tmp_path, "tokens": None, "base_url": "http://fake", "target": Target(), "prefix": "bench-x"}
+    runner._outage(context)
+    assert events == ["before.json", ("break", "failover", "memorystore"), "during-001.json", "during-002.json", "during-003.json", ("restore", "failover", "memorystore"), "recovery.json", "after.json"]
+    during = json.loads((tmp_path / "limited" / "during.json").read_text())
+    assert during["slices"] == 3 and during["statuses"]["503"] == 600 and during["statuses"]["200"] == 2400 and during["latency"]["p99_us"] == 9
+    assert [entry["statuses"]["503"] for entry in json.loads((tmp_path / "limited" / "during-timeline.json").read_text())] == [0, 600, 0]
+    result = _after(_context(tmp_path, run), "unavailable-during-outage")
+    assert result.status == "PASS" and "503 in 1 slices (600 requests, about 5 s)" in result.seen
+    assert _after(_context(tmp_path, _run("stability/outage/fail-open", "memorystore", socket_timeout=0.5, outage="failover")), "allowed-during-outage").status == "FAIL"
+
+
+def _failover_results(tmp_path, slices):
+    timeline = []
+    for index, (statuses, errors) in enumerate(slices, 1):
+        timeline.append({"slice": index, "seconds": 5.0, "statuses": statuses, "errors": errors, "p99_us": 1})
+    total = {key: sum(entry["statuses"].get(key, 0) for entry in timeline) for key in ("200", "401", "429", "503", "other")}
+    errors = {key: sum(entry["errors"].get(key, 0) for entry in timeline) for key in ("connect", "read", "write", "status", "timeout")}
+    _write(tmp_path / "limited" / "during.json", {"statuses": total, "errors": errors})
+    _write(tmp_path / "limited" / "during-timeline.json", timeline)
+    _write(tmp_path / "limited" / "before.json", _segment({"200": 1000}))
+
+
+@pytest.mark.parametrize(
+    ("scenario", "slices", "status"),
+    [
+        ("stability/outage/fail-closed", [({"200": 900}, {}), ({"200": 900}, {})], "PASS"),
+        ("stability/outage/fail-closed", [({"200": 500, "503": 400}, {}), ({"200": 900}, {})], "PASS"),
+        ("stability/outage/fail-closed", [({"200": 500, "other": 3}, {}), ({"200": 900}, {})], "FAIL"),
+        ("stability/outage/fail-closed", [({"200": 500}, {"timeout": 4}), ({"200": 900}, {})], "FAIL"),
+        ("stability/outage/fail-open", [({"200": 900}, {}), ({"200": 900}, {})], "PASS"),
+        ("stability/outage/fail-open", [({"200": 500, "503": 1}, {}), ({"200": 900}, {})], "FAIL"),
+    ],
+)
+def test_failover_checks_judge_the_answers_not_the_blip(tmp_path, scenario, slices, status):
+    _failover_results(tmp_path, slices)
+    run = _run(scenario, "memorystore", socket_timeout=0.5, outage="failover")
+    check = "unavailable-during-outage" if "closed" in scenario else "allowed-during-outage"
+    assert _after(_context(tmp_path, run), check).status == status

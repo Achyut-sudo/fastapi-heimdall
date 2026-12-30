@@ -470,8 +470,26 @@ def _hangs(run) -> bool :
     return run.outage == "freeze" and run.socket_timeout is None
 
 
+def _during_failover(context : dict, status : str, behaviour : str) :
+    during = _segment(context, "during")
+    timeline = json.loads((context["directory"] / "limited" / "during-timeline.json").read_text())
+    clean = all(during["errors"][name] == 0 for name in SOCKET_ERRORS)
+    allowed = {"200", status}
+    unexpected = {key: value for key, value in during["statuses"].items() if key not in allowed and value}
+    refused = [entry for entry in timeline if entry["statuses"].get("503")]
+    measured = (
+        f"{_answered(during)} answered over {len(timeline)} slices ({sum(entry['seconds'] for entry in timeline):.0f} s): {during['statuses']}, errors {during['errors']}; "
+        + (f"503 in {len(refused)} slices ({sum(entry['statuses']['503'] for entry in refused)} requests, about {sum(entry['seconds'] for entry in refused):.0f} s)" if refused else "no request refused")
+    )
+    if status == "503" :
+        return clean and not unexpected, "during the failover every answer is 200 or 503 (FAIL_CLOSED), with no socket errors; how many 503s, and for how long, is measured", measured
+    return clean and not unexpected, "during the failover every answer is 200 (FAIL_OPEN), with no socket errors", measured
+
+
 def _during(context : dict, status : str, behaviour : str) :
     run = context["run"]
+    if run.outage == "failover" :
+        return _during_failover(context, status, behaviour)
     before, during = _segment(context, "before"), _segment(context, "during")
     answered = _answered(during)
     seen = f"{answered} answered ({during['statuses']}), errors {during['errors']}; {_answered(before)} answered before"

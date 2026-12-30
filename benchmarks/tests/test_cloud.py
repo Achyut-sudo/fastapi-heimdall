@@ -289,3 +289,16 @@ def test_the_control_service_refuses_to_start_without_a_token(monkeypatch):
     monkeypatch.delenv("HEIMDALL_CONTROL_TOKEN", raising=False)
     with pytest.raises(SystemExit):
         control_main.main(["--role", "app", "--listen", "127.0.0.1:0", "--app-host", "127.0.0.1", "--trusted-proxy", "127.0.0.1"])
+
+
+def test_failover_done_asks_google_until_it_is_done(monkeypatch):
+    answers = iter([{"name": "op"}, {"done": False}, {"done": True}, {"state": "READY"}])
+    calls = []
+    monkeypatch.setattr(CloudTarget, "_google", lambda self, path, body=None: calls.append(path) or next(answers))
+    target = CloudTarget(CONFIG | {"memorystore_instances": {"memorystore": "i"}})
+    target.break_redis("failover", "memorystore")
+    assert target.failover_done() is False
+    assert target.failover_done() is True
+    assert target.failover_done() is True
+    target.restore_redis("failover", "memorystore")
+    assert calls == ["i:failover", "op", "op", "i"]

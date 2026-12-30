@@ -8,6 +8,8 @@ SOAK_SEGMENT_SECONDS = 300
 EXPIRY_WAIT_SECONDS = 65
 RECOVERY_SECONDS = 5
 RESTORE_SECONDS = 10
+FAILOVER_SLICE_SECONDS = 5
+FAILOVER_SECONDS = 90
 BURST_SECONDS = 1.5
 MIN_RATE_SECONDS = 30
 PROFILES = {"full": 1.0, "half": 0.5}
@@ -115,7 +117,8 @@ class Run:
             case "soak" :
                 return RESTART_SECONDS + CALIBRATION_SECONDS + timing["warmup_seconds"] + self.soak_segments * SOAK_SEGMENT_SECONDS + EXPIRY_WAIT_SECONDS
             case "outage" :
-                measured = 3 * timing["run_seconds"] + RECOVERY_SECONDS + RESTORE_SECONDS
+                during = FAILOVER_SECONDS if self.outage == "failover" else timing["run_seconds"]
+                measured = 2 * timing["run_seconds"] + during + RECOVERY_SECONDS + RESTORE_SECONDS
             case "rate" :
                 measured = timing["runs"] * timing["run_seconds"] + CALIBRATION_SECONDS // len(self.targets)
             case _ :

@@ -13,7 +13,7 @@ from app.main import REDIS_POOL, LibraryMismatchError
 from loadgen import settings
 from orchestrator import burst, checks, environment
 from orchestrator.collect import Sampler, counter_change, tcp_counters
-from orchestrator.matrix import EXPIRY_WAIT_SECONDS, RECOVERY_SECONDS, SOAK_SEGMENT_SECONDS, Options, Run
+from orchestrator.matrix import EXPIRY_WAIT_SECONDS, FAILOVER_SLICE_SECONDS, RECOVERY_SECONDS, SOAK_SEGMENT_SECONDS, Options, Run
 from orchestrator.probe import Callers, scenario_parts
 
 RATE_CONNECTIONS = 200
@@ -178,6 +178,40 @@ def _soak(context : dict) -> None :
         (directory / "soak.json").write_text(json.dumps({"keys_at_end": at_end, "keys_after_expiry": after, "waited_seconds": EXPIRY_WAIT_SECONDS}, indent=2))
 
 
+MAX_FAILOVER_SLICES = 180
+
+
+def combine(results : list[dict]) -> dict :
+    seconds = sum(result["duration_us"] for result in results) / 1_000_000
+    requests = sum(result["requests"] for result in results)
+    return {
+        "duration_us": sum(result["duration_us"] for result in results),
+        "requests": requests,
+        "requests_per_second": requests / seconds if seconds else 0.0,
+        "errors": {key: sum(result["errors"][key] for result in results) for key in results[0]["errors"]},
+        "statuses": {key: sum(result["statuses"][key] for result in results) for key in results[0]["statuses"]},
+        "latency": {key: max(result["latency"][key] for result in results) for key in results[0]["latency"]},
+        "slices": len(results),
+    }
+
+
+def _during_failover(context : dict, name : str, lua : Path) -> dict :
+    run, directory, target = context["run"], context["directory"], context["target"]
+    slices = []
+    for index in range(1, MAX_FAILOVER_SLICES + 1) :
+        slices.append(_load(target, run, context["base_url"], lua, FAILOVER_SLICE_SECONDS, directory / name / f"during-{index:03d}.json"))
+        if target.failover_done() :
+            break
+    timeline = [
+        {"slice": index, "seconds": round(result["duration_us"] / 1_000_000, 1), "statuses": result["statuses"], "errors": result["errors"], "p99_us": result["latency"]["p99_us"]}
+        for index, result in enumerate(slices, 1)
+    ]
+    (directory / name / "during-timeline.json").write_text(json.dumps(timeline, indent=2))
+    combined = combine(slices)
+    (directory / name / "during.json").write_text(json.dumps(combined, indent=2))
+    return combined
+
+
 def _outage(context : dict) -> None :
     run, timing, directory, target = context["run"], context["timing"], context["directory"], context["target"]
     pid_before = target.app_pid()
@@ -190,7 +224,11 @@ def _outage(context : dict) -> None :
         _describe(name, "before", _load(target, run, context["base_url"], lua, timing["run_seconds"], directory / name / "before.json"))
         target.break_redis(run.outage, run.storage)
         try :
-            _describe(name, f"during ({run.outage})", _load(target, run, context["base_url"], lua, timing["run_seconds"], directory / name / "during.json"))
+            if run.outage == "failover" :
+                during = _during_failover(context, name, lua)
+            else :
+                during = _load(target, run, context["base_url"], lua, timing["run_seconds"], directory / name / "during.json")
+            _describe(name, f"during ({run.outage})", during)
         finally :
             target.restore_redis(run.outage, run.storage)
         _describe(name, "recovery", _load(target, run, context["base_url"], lua, RECOVERY_SECONDS, directory / name / "recovery.json"))

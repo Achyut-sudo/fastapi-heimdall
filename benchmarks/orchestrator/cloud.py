@@ -40,6 +40,7 @@ class CloudTarget(Target) :
         self._control_headers = {"authorization": f"Bearer {config['control_token']}"} if config.get("control_token") else {}
         self._started = False
         self._failover = None
+        self._failover_result = None
 
     @classmethod
     def from_file(cls, path : Path) -> "CloudTarget" :
@@ -94,6 +95,16 @@ class CloudTarget(Target) :
             raise TargetError(f"this cloud set-up has no Memorystore instance for {storage}")
         operation = self._google(f"{instance}:failover", {"dataProtectionMode": "LIMITED_DATA_LOSS"})
         self._failover = operation["name"]
+        self._failover_result = None
+
+    def failover_done(self) -> bool :
+        if self._failover is None :
+            raise TargetError("no failover is in progress")
+        if self._failover_result is None :
+            operation = self._google(self._failover)
+            if operation.get("done") :
+                self._failover_result = operation
+        return self._failover_result is not None
 
     def restore_redis(self, kind : str, storage : str = "redis", timeout : float = FAILOVER_TIMEOUT) -> None :
         if kind != "failover" :
@@ -102,14 +113,13 @@ class CloudTarget(Target) :
         if self._failover is None :
             raise TargetError("no failover is in progress")
         deadline = time.monotonic() + timeout
-        while True :
-            operation = self._google(self._failover)
-            if operation.get("done") :
-                break
+        while not self.failover_done() :
             if time.monotonic() > deadline :
                 raise TargetError(f"the failover did not finish within {timeout:.0f} seconds")
             time.sleep(5)
+        operation = self._failover_result
         self._failover = None
+        self._failover_result = None
         if "error" in operation :
             raise TargetError(f"the failover failed: {operation['error']}")
         while self._google(self.memorystore_instances[storage]).get("state") != "READY" :
