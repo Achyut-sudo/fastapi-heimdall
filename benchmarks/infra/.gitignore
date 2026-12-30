@@ -6,3 +6,6 @@ crash.log
 *.tfvars.json
 terraform.tfstate.d/
 code.tar.gz
+runs/
+.plugin-cache/
+.init.lock/

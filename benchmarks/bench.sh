@@ -4,6 +4,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO="$(cd "$HERE/.." && pwd -P)"
 INFRA="$HERE/infra"
+RUNS="$INFRA/runs"
 RESULTS="$HERE/results/cloud"
 ZONE="us-central1-a"
 POLL_SECONDS=60
@@ -16,6 +17,7 @@ usage: bench.sh <command> [options] [selection options]
 
 commands:
   plan    show what `up` would create, without creating anything
+  list    show the runs that exist, and their state
   up      create the machines; the run starts by itself when they boot
   status  show the boot progress and the run's progress
   fetch   copy the results to results/cloud/<run id>/
@@ -24,7 +26,7 @@ commands:
 
 options:
   --source local|github   where the VMs get the code (default: local)
-  --run ID                the run to act on (default: the current one)
+  --run ID                the run to act on (needed when several runs exist)
   --keep                  with all: do not run down at the end
   --yes                   with up and all: do not ask before creating
 
@@ -66,6 +68,20 @@ elif command -v terraform >/dev/null; then TOFU=terraform
 else fail "neither tofu nor terraform is installed"; fi
 tf() { "$TOFU" -chdir="$INFRA" "$@"; }
 
+run_dir() { printf '%s\n' "$RUNS/$RUN_ID"; }
+
+use_run() {
+    export TF_DATA_DIR="$(run_dir)/.terraform"
+    export TF_PLUGIN_CACHE_DIR="$INFRA/.plugin-cache"
+    mkdir -p "$(run_dir)" "$TF_PLUGIN_CACHE_DIR"
+    if [ ! -f "$(run_dir)/.initialised" ]; then
+        until mkdir "$INFRA/.init.lock" 2>/dev/null; do sleep 1; done
+        tf init -input=false -reconfigure -backend-config="path=$(run_dir)/terraform.tfstate" >/dev/null || { rmdir "$INFRA/.init.lock"; fail "tofu init failed for run $RUN_ID"; }
+        rmdir "$INFRA/.init.lock"
+        touch "$(run_dir)/.initialised"
+    fi
+}
+
 preflight() {
     for tool in gcloud uv git; do
         command -v "$tool" >/dev/null || fail "$tool is not installed"
@@ -74,7 +90,6 @@ preflight() {
     [ -n "$PROJECT" ] || fail "no Google Cloud project: set BENCH_PROJECT or run gcloud config set project ID"
     gcloud auth application-default print-access-token >/dev/null 2>&1 || fail "no application-default login: run gcloud auth application-default login"
     say "project $PROJECT, zone $ZONE, using $TOFU"
-    [ -d "$INFRA/.terraform" ] || tf init -input=false >/dev/null
 }
 
 selection_json() {
@@ -85,15 +100,24 @@ json_field() {
     uv run --quiet --no-project python -c "import json, sys; data = json.load(sys.stdin); print($1)"
 }
 
-workspace_dir() { printf '%s\n' "$INFRA/terraform.tfstate.d/$RUN_ID"; }
+runs() {
+    [ -d "$RUNS" ] || return 0
+    for dir in "$RUNS"/*/; do
+        [ -f "$dir/vars.tfvars.json" ] && basename "$dir"
+    done
+    return 0
+}
 
 select_run() {
     if [ -z "$RUN_ID" ]; then
-        RUN_ID="$(tf workspace show)"
+        local found
+        found="$(runs)"
+        [ -n "$found" ] || fail "no run exists"
+        [ "$(printf '%s\n' "$found" | wc -l | tr -d ' ')" = 1 ] || fail "several runs exist, so pass --run ID: $(printf '%s ' $found)"
+        RUN_ID="$found"
     fi
-    [ "$RUN_ID" != "default" ] || fail "no current run: pass --run ID (see the folders in infra/terraform.tfstate.d/)"
-    [ -f "$(workspace_dir)/vars.tfvars.json" ] || fail "no run named $RUN_ID"
-    tf workspace select "$RUN_ID" >/dev/null
+    [ -f "$(run_dir)/vars.tfvars.json" ] || fail "no run named $RUN_ID"
+    use_run
 }
 
 bucket() { tf output -raw bucket; }
@@ -112,9 +136,9 @@ write_vars() {
         dirty=false
     fi
     args="${SELECTION[*]-}"
-    mkdir -p "$(workspace_dir)"
+    mkdir -p "$(run_dir)"
     PROJECT="$PROJECT" RUN_ID="$RUN_ID" HOURS="$hours" SOURCE_KIND="$SOURCE_KIND" COMMIT="$commit" DIRTY="$dirty" ARGS="$args" STORAGES="$storages" \
-        uv run --quiet --no-project python - > "$(workspace_dir)/vars.tfvars.json" <<'PY'
+        uv run --quiet --no-project python - > "$(run_dir)/vars.tfvars.json" <<'PY'
 import json, os
 storages = os.environ["STORAGES"].split()
 print(json.dumps({
@@ -144,29 +168,32 @@ pack_code() {
 
 cmd_plan() {
     preflight
-    RUN_ID="plan$(date -u +%H%M%S)"
+    RUN_ID="plan$(date -u +%H%M%S)$$"
+    RUN_ID="${RUN_ID:0:16}"
     local selection
     selection="$(selection_json)"
+    use_run
     write_vars "$selection"
-    tf plan -no-color -input=false -lock=false -var-file="$(workspace_dir)/vars.tfvars.json" | grep -E "^  # |^Plan:" || true
-    rm -rf "$(workspace_dir)"
+    tf plan -no-color -input=false -lock=false -var-file="$(run_dir)/vars.tfvars.json" | grep -E "^  # |^Plan:" || true
+    rm -rf "$(run_dir)"
 }
 
 cmd_up() {
     preflight
-    RUN_ID="r$(date -u +%y%m%d-%H%M)"
+    RUN_ID="r$(date -u +%y%m%d-%H%M%S)"
     local selection answer archive
     selection="$(selection_json)"
     [ "$(json_field 'len(data["runs"])' <<<"$selection")" != "0" ] || fail "the selection has no runs"
-    tf workspace new "$RUN_ID" >/dev/null
+    [ ! -e "$(run_dir)" ] || fail "run $RUN_ID already exists; try again in a second"
+    use_run
     UP_STARTED=1
     write_vars "$selection"
     if [ "$YES" = 0 ]; then
         read -r -p "bench.sh: create 3 VMs$(json_field '" and Memorystore" if any(s.startswith("memorystore") for s in data["storages"]) else ""' <<<"$selection") in $PROJECT now? This costs money (from your credit first). [y/N] " answer
-        [ "$answer" = y ] || [ "$answer" = Y ] || { tf workspace select default >/dev/null; tf workspace delete "$RUN_ID" >/dev/null; rm -rf "$(workspace_dir)"; fail "cancelled; nothing was created"; }
+        [ "$answer" = y ] || [ "$answer" = Y ] || { UP_STARTED=0; rm -rf "$(run_dir)"; fail "cancelled; nothing was created"; }
     fi
     say "creating the bucket"
-    tf apply -input=false -auto-approve -var-file="$(workspace_dir)/vars.tfvars.json" -target=google_storage_bucket.bench >/dev/null \
+    tf apply -input=false -auto-approve -var-file="$(run_dir)/vars.tfvars.json" -target=google_storage_bucket.bench >/dev/null \
         || fail "creating the bucket failed; run bench.sh down --run $RUN_ID to delete anything created"
     if [ "$SOURCE_KIND" = "local" ]; then
         archive="$(pack_code)"
@@ -174,7 +201,7 @@ cmd_up() {
         rm -f "$archive"
     fi
     say "creating the network, the VMs and the rest (Memorystore takes a few minutes)"
-    tf apply -input=false -auto-approve -var-file="$(workspace_dir)/vars.tfvars.json" >/dev/null \
+    tf apply -input=false -auto-approve -var-file="$(run_dir)/vars.tfvars.json" >/dev/null \
         || fail "creating the machines failed; run bench.sh down --run $RUN_ID to delete anything created"
     say "created run $RUN_ID; the VMs are setting themselves up, then the run starts. Watch it with: bench.sh status"
 }
@@ -218,20 +245,28 @@ cmd_fetch() {
 cmd_down() {
     select_run
     local vars
-    vars="$(workspace_dir)/vars.tfvars.json"
+    vars="$(run_dir)/vars.tfvars.json"
     if (cmd_fetch); then
         say "deleting everything run $RUN_ID created"
         tf destroy -input=false -auto-approve -var-file="$vars" >/dev/null
         cp "$vars" "$RESULTS/$RUN_ID/vars.tfvars.json" 2>/dev/null || true
-        tf workspace select default >/dev/null
-        tf workspace delete "$RUN_ID" >/dev/null
-        rm -rf "$(workspace_dir)"
+        rm -rf "$(run_dir)"
         say "deleted; nothing of run $RUN_ID is left in the project"
     else
         say "the results could not be fetched, so the bucket is KEPT; deleting the VMs and Memorystore only"
         tf destroy -input=false -auto-approve -var-file="$vars" -target=google_compute_instance.bench -target=google_redis_instance.plain -target=google_redis_instance.tls >/dev/null
         fail "run bench.sh fetch --run $RUN_ID, then bench.sh down --run $RUN_ID, to finish"
     fi
+}
+
+cmd_list() {
+    local found
+    found="$(runs)"
+    [ -n "$found" ] || { say "no runs exist"; return 0; }
+    for RUN_ID in $found; do
+        use_run
+        printf '  %-16s %s\n' "$RUN_ID" "$(run_state)"
+    done
 }
 
 cmd_all() {
@@ -257,6 +292,7 @@ cmd_all() {
 
 case "$COMMAND" in
     plan) cmd_plan ;;
+    list) cmd_list ;;
     up) cmd_up ;;
     status) cmd_status ;;
     fetch) cmd_fetch ;;

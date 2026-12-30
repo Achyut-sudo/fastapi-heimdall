@@ -307,6 +307,23 @@ With `--profile half`, the sessions take about 2 h 10 min, 4 h 35 min, 2 h 40 mi
 2 h (the soak keeps its full length): about 11 h 25 min in total, instead of about
 20 h 40 min.
 
+**Sessions can run in parallel.** Each run has its own id, network, VMs, bucket and
+OpenTofu state (`infra/runs/<run id>/`), so two `bench.sh` processes never touch each
+other's resources; with several runs, `status`, `fetch` and `down` need `--run`, and
+`bench.sh list` shows them. The project's quota limits how many run at once: a session
+uses 12 C3 CPUs, and the project allows 24 in `us-central1` (32 in all regions), so
+**two at a time**. Pairing the long session with the short ones, the whole phase 1 takes
+about 10 hours:
+
+| Round | In parallel | Time |
+|---|---|---|
+| 1 | session 2, and session 1 followed by session 4 | about 9 h |
+| 2 | session 3 | about 5 h |
+
+or, with session 3 started as soon as session 1 and 4's slot is free, about 9.5 hours
+in all. Sessions that run at the same time are on different machines, which is fine:
+no comparison spans two sessions.
+
 Merged sessions stay comparable because:
 
 - **every session uses the same setup:** the same machine types and zone, the same
@@ -533,6 +550,13 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
     or 503, with `FAIL_OPEN` every answer is 200, never another error, a socket error
     or a hang; how many requests were refused, and for how long, is measured and
     reported, since that is Google's behaviour.
+26. **Sessions can run two at a time.** Each run keeps its own OpenTofu folder and state
+    (`infra/runs/<run id>/`, with no shared "current run"), run ids include the seconds,
+    and with several runs `status`, `fetch` and `down` require `--run`, so parallel
+    `bench.sh` processes cannot act on each other's run. The project's quota (24 C3
+    CPUs in the region, 12 per session) allows two at once, which brings phase 1 to
+    about 10 hours. Considered: OpenTofu workspaces (one selected workspace shared by
+    every process) and running the sessions one after another (about 22 hours).
 
 ## Open questions
 
