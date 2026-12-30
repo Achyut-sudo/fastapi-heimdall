@@ -5,6 +5,32 @@ import time
 from pathlib import Path
 
 REDIS_FIELDS = ("used_memory", "connected_clients", "instantaneous_ops_per_sec")
+TCP_COUNTERS = {
+    "TcpExt": ("ListenOverflows", "ListenDrops", "TCPBacklogDrop", "TCPAbortOnTimeout", "TCPAbortOnData", "TCPReqQFullDrop", "TCPReqQFullDoCookies", "SyncookiesSent"),
+    "Tcp": ("ActiveOpens", "PassiveOpens", "AttemptFails", "EstabResets", "CurrEstab", "RetransSegs", "InErrs", "OutRsts"),
+}
+
+
+def tcp_counters(root : Path = Path("/proc/net")) -> dict | None :
+    found = {}
+    for name in ("netstat", "snmp") :
+        path = root / name
+        if not path.exists() :
+            return None
+        lines = path.read_text().splitlines()
+        for header, values in zip(lines[::2], lines[1::2]) :
+            section, _, keys = header.partition(":")
+            if section not in TCP_COUNTERS :
+                continue
+            row = dict(zip(keys.split(), values.partition(":")[2].split()))
+            found.update({key: int(row[key]) for key in TCP_COUNTERS[section] if key in row})
+    return found
+
+
+def counter_change(before : dict | None, after : dict | None) -> dict | None :
+    if before is None or after is None :
+        return None
+    return {key: after[key] - before.get(key, 0) for key in after if key == "CurrEstab" or after[key] != before.get(key, 0)}
 
 
 def cpu_seconds(text : str) -> float :

@@ -139,6 +139,12 @@ class CloudTarget(Target) :
     def app_usage(self) -> dict :
         return self._control(f"{self.app_control}/app/usage")
 
+    def app_log(self, offset : int) -> dict :
+        return self._control(f"{self.app_control}/app/log", {"offset": offset})
+
+    def app_network(self) -> dict :
+        return self._control(f"{self.app_control}/app/network")
+
     def stop_app(self) -> None :
         if self._started :
             self._control(f"{self.app_control}/app/stop", {})

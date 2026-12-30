@@ -30,6 +30,7 @@ def build_parser() -> argparse.ArgumentParser :
     parser.add_argument("--runs", type=int, default=None, help="measured runs per target (default: the catalogue's timing)")
     parser.add_argument("--duration", type=int, default=None, help="exact seconds per measured run, for every group (cannot be combined with --profile)")
     parser.add_argument("--profile", choices=("full", "half"), default="full", help="full: the catalogue's timing; half: every warm-up and run halved")
+    parser.add_argument("--burst-repeat", type=int, default=None, help="bursts per burst run (default: the catalogue's), for investigations")
     parser.add_argument("--dry-run", action="store_true", help="list the runs and the expected time, and stop")
     parser.add_argument("--verify-only", action="store_true", help="run the behaviour checks only, without load tests")
     parser.add_argument("--json", action="store_true", help="with --dry-run: print the runs, storages and seconds as JSON")
@@ -52,6 +53,7 @@ def main(argv : list[str] | None = None) -> int :
             runs=args.runs,
             duration=args.duration,
             profile=args.profile,
+            burst_repeat=args.burst_repeat,
         )
         runs, skipped = expand(catalogue.load(), options)
     except catalogue.CatalogueError as error :

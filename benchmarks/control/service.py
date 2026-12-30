@@ -7,7 +7,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from orchestrator.collect import process_tree
+from orchestrator.collect import process_tree, tcp_counters
 
 BENCHMARKS = Path(__file__).resolve().parent.parent
 MAX_BODY = 1_000_000
@@ -86,6 +86,18 @@ class AppRole :
         stderr = (self.work / "app.stderr").read_text()[-2000:] if code is not None else ""
         return {"running": code is None, "pid": process.pid, "exit": code, "stderr": stderr}
 
+    def log(self, body : dict) -> dict :
+        offset = body.get("offset", 0)
+        if type(offset) is not int or offset < 0 :
+            raise RequestError("offset must be a whole number of bytes")
+        path = self.work / "app.stderr"
+        data = path.read_bytes() if path.exists() else b""
+        return {"size": len(data), "text": data[offset:][-65536:].decode(errors="replace")}
+
+    def network(self) -> dict :
+        completed = subprocess.run(["ss", "-s"], capture_output=True, text=True)
+        return {"tcp": tcp_counters(), "ss": completed.stdout.strip()}
+
     def usage(self) -> dict :
         process = self._process
         if process is None or process.poll() is not None :
@@ -93,7 +105,10 @@ class AppRole :
         return process_tree(process.pid)
 
     def routes(self) :
-        return {("POST", "/app/start"): self.start, ("POST", "/app/stop"): self.stop, ("GET", "/app/status"): self.status, ("GET", "/app/usage"): self.usage}
+        return {
+            ("POST", "/app/start"): self.start, ("POST", "/app/stop"): self.stop, ("GET", "/app/status"): self.status,
+            ("GET", "/app/usage"): self.usage, ("POST", "/app/log"): self.log, ("GET", "/app/network"): self.network,
+        }
 
 
 class RedisRole :

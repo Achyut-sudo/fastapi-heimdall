@@ -12,7 +12,7 @@ from pathlib import Path
 from app.main import REDIS_POOL, LibraryMismatchError
 from loadgen import settings
 from orchestrator import burst, checks, environment
-from orchestrator.collect import Sampler
+from orchestrator.collect import Sampler, counter_change, tcp_counters
 from orchestrator.matrix import EXPIRY_WAIT_SECONDS, RECOVERY_SECONDS, SOAK_SEGMENT_SECONDS, Options, Run
 from orchestrator.probe import Callers, scenario_parts
 
@@ -101,6 +101,7 @@ def run_spec(run : Run, target) -> dict :
         "phase": run.phase,
         "socket_timeout": run.socket_timeout,
         "redis_pool": REDIS_POOL if run.storage != "memory" else None,
+        "log_warnings": run.kind == "burst",
     }
 
 
@@ -200,16 +201,39 @@ def _outage(context : dict) -> None :
     (directory / "outage.json").write_text(json.dumps(found, indent=2))
 
 
+def _app_network(target) -> dict | None :
+    try :
+        return target.app_network()
+    except Exception as error :
+        return {"error": f"{type(error).__name__}: {error}"}
+
+
 def _bursts(context : dict) -> None :
-    run, directory = context["run"], context["directory"]
+    run, directory, target = context["run"], context["directory"], context["target"]
     shape = run.scenario["burst"]
+    repeat = context["timing"]["burst_repeat"]
     callers = Callers(run.scenario)
     (directory / "limited").mkdir(exist_ok=True)
     bursts = []
-    for index in range(1, shape["repeat"] + 1) :
+    log_offset = 0
+    for index in range(1, repeat + 1) :
+        app_before, load_before = _app_network(target), tcp_counters()
         found = burst.fire(context["base_url"], run.scenario, callers.fresh(scenario_parts(run.scenario)), shape["size"])
+        app_after, load_after = _app_network(target), tcp_counters()
+        found["app_tcp"] = counter_change((app_before or {}).get("tcp"), (app_after or {}).get("tcp"))
+        found["load_tcp"] = counter_change(load_before, load_after)
+        found["app_sockets"] = (app_after or {}).get("ss") or (app_after or {}).get("error")
+        try :
+            log = target.app_log(log_offset)
+        except Exception as error :
+            log = {"size": log_offset, "text": f"(the app's log could not be read: {type(error).__name__}: {error})"}
+        if log is not None :
+            found["app_log"] = log["text"][-8000:]
+            log_offset = log["size"]
         bursts.append(found)
-        _log(f"    burst {index}/{shape['repeat']}: {found['statuses']} (sent within {found['send_spread_ms']} ms)")
+        note = "" if found["statuses"] == {"200": shape["limit"], "429": shape["size"] - shape["limit"]} else f"  NOT EXACT; app TCP {found['app_tcp']}; load TCP {found['load_tcp']}; app log: {found.get('app_log', '')[-300:]!r}"
+        stalled = f"; {found['stalled']} answers stalled on the way back (status received, the rest delayed over 30 s)" if found.get("stalled") else ""
+        _log(f"    burst {index}/{repeat}: {found['statuses']} (sent within {found['send_spread_ms']} ms){stalled}{note}")
         time.sleep(BURST_PAUSE_SECONDS)
     (directory / "limited" / "bursts.json").write_text(json.dumps(bursts, indent=2))
 

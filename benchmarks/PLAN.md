@@ -517,6 +517,15 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
     image (faster boot, but one more thing to build and keep current) and a single
     source (local only: nothing ties results to a pushed commit; GitHub only: every try
     needs a push).
+24. **The burst check judges the limiter's decisions, and reports delivery apart.** In the
+    cloud, about 1 burst in 70 had a few answers stall on the way back: their status
+    line arrived, the rest did not within 30 s (packets lost and retransmitted between
+    the VMs; the app machine showed exactly as many orphaned sockets, and no library
+    warning or server error). The sender keeps the status line of such an answer, so
+    "exactly 100 allowed" is checked on every answer's status; stalled deliveries are
+    counted and reported, but do not fail the check. An answer with no status line at
+    all still fails it, since its decision is unknown. Each burst also records both
+    machines' TCP counters and the app's new log lines.
 
 ## Open questions
 

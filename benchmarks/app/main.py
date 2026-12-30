@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import importlib.metadata
 import json
+import logging
 import operator
 import os
 from pathlib import Path
@@ -196,9 +197,21 @@ def _method_and_path(kind : str, prefix : str) -> tuple[str, str] :
     return "GET", prefix
 
 
+def _log_warnings() -> None :
+    logger = logging.getLogger("fastapi_heimdall")
+    if not any(getattr(handler, "_heimdall_bench", False) for handler in logger.handlers) :
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s pid=%(process)d %(levelname)s %(name)s: %(message)s"))
+        handler._heimdall_bench = True
+        logger.addHandler(handler)
+        logger.setLevel(logging.WARNING)
+
+
 def create_app(spec : dict) -> FastAPI :
     scenario = spec["scenario"]
     check_library(scenario["library_version"])
+    if spec.get("log_warnings") :
+        _log_warnings()
     phase = spec.get("phase", scenario["phases"][0])
     kind = scenario["endpoint"]["kind"]
     baseline_kind = "plain" if kind == "info" else kind

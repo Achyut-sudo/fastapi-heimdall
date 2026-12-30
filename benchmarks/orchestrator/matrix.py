@@ -23,6 +23,7 @@ class Options:
     runs : int | None = None
     duration : int | None = None
     profile : str = "full"
+    burst_repeat : int | None = None
 
     def __post_init__(self) :
         if self.profile not in PROFILES :
@@ -36,6 +37,8 @@ class Options:
             raise catalogue.CatalogueError("--workers and --concurrency take positive whole numbers")
         if self.runs is not None and (type(self.runs) is not int or self.runs < 1) :
             raise catalogue.CatalogueError(f"--runs must be a positive whole number, got {self.runs!r}")
+        if self.burst_repeat is not None and (type(self.burst_repeat) is not int or not 1 <= self.burst_repeat <= 500) :
+            raise catalogue.CatalogueError(f"--burst-repeat must be a whole number from 1 to 500, got {self.burst_repeat!r}")
         if self.duration is not None and (type(self.duration) is not int or self.duration < 1) :
             raise catalogue.CatalogueError(f"--duration must be a positive number of seconds, got {self.duration!r}")
 
@@ -100,13 +103,15 @@ class Run:
             timing["runs"] = options.runs
         if options.duration is not None :
             timing["run_seconds"] = options.duration
+        if "burst" in self.scenario :
+            timing["burst_repeat"] = options.burst_repeat or self.scenario["burst"]["repeat"]
         return timing
 
     def estimated_seconds(self, options : Options) -> int :
         timing = self.timing(options)
         match self.kind :
             case "burst" :
-                return RESTART_SECONDS + round(self.scenario["burst"]["repeat"] * BURST_SECONDS)
+                return RESTART_SECONDS + round(timing["burst_repeat"] * BURST_SECONDS)
             case "soak" :
                 return RESTART_SECONDS + CALIBRATION_SECONDS + timing["warmup_seconds"] + self.soak_segments * SOAK_SEGMENT_SECONDS + EXPIRY_WAIT_SECONDS
             case "outage" :

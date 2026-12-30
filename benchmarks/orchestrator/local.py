@@ -118,6 +118,13 @@ class LocalTarget(Target) :
             raise TargetError("the app is not running")
         return self._app.pid
 
+    def app_log(self, offset : int) -> dict | None :
+        return None
+
+    def app_network(self) -> dict :
+        from orchestrator.collect import tcp_counters
+        return {"tcp": tcp_counters(), "ss": None}
+
     def app_usage(self) -> dict :
         from orchestrator.collect import process_tree
         if self._app is None :

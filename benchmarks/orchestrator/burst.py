@@ -26,7 +26,7 @@ def percentile(values : list[float], share : float) -> float :
     return ordered[min(len(ordered) - 1, max(0, round(share * len(ordered)) - 1))]
 
 
-async def _fire(base_url : str, payload : bytes, size : int, timeout : float) -> tuple[Counter, float, list[float]] :
+async def _fire(base_url : str, payload : bytes, size : int, timeout : float) -> tuple[Counter, float, list[float], int] :
     address = urlsplit(base_url)
     opening = asyncio.Semaphore(OPEN_AT_ONCE)
 
@@ -47,17 +47,26 @@ async def _fire(base_url : str, payload : bytes, size : int, timeout : float) ->
 
     async def one(reader, writer) :
         await release.wait()
+        stage = "before-send"
+        status = None
         started = time.monotonic()
-        writer.write(payload)
-        await writer.drain()
-        sent.append(time.monotonic())
         try :
-            answer = await asyncio.wait_for(reader.read(), timeout)
+            writer.write(payload)
+            await asyncio.wait_for(writer.drain(), timeout)
+            sent.append(time.monotonic())
+            stage = "no-answer"
+            first = await asyncio.wait_for(reader.readline(), timeout)
+            if not first :
+                return "closed-without-answer", False
+            parts = first.split()
+            status = parts[1].decode() if len(parts) >= 2 else "no answer"
+            await asyncio.wait_for(reader.read(), timeout)
             durations.append(time.monotonic() - started)
-            parts = answer.split(b"\r\n", 1)[0].split()
-            return parts[1].decode() if len(parts) >= 2 else "no answer"
+            return status, False
         except (TimeoutError, ConnectionError) as error :
-            return type(error).__name__
+            if status is not None :
+                return status, True
+            return f"{type(error).__name__}:{stage}", False
         finally :
             writer.close()
 
@@ -65,11 +74,12 @@ async def _fire(base_url : str, payload : bytes, size : int, timeout : float) ->
     await asyncio.sleep(0)
     release.set()
     answers = await asyncio.gather(*tasks)
-    return Counter(answers), (max(sent) - min(sent)) if sent else 0.0, durations
+    stalled = sum(1 for _, stuck in answers if stuck)
+    return Counter(status for status, _ in answers), (max(sent) - min(sent)) if sent else 0.0, durations, stalled
 
 
 def fire(base_url : str, scenario : dict, values : dict[str, str], size : int, timeout : float = 30.0) -> dict :
     payload = raw_request(urlsplit(base_url).netloc, build_request(scenario, values))
-    answers, spread, durations = asyncio.run(_fire(base_url, payload, size, timeout))
+    answers, spread, durations, stalled = asyncio.run(_fire(base_url, payload, size, timeout))
     latency = {name: round(percentile(durations, share) * 1000, 2) for name, share in (("p50_ms", 0.5), ("p99_ms", 0.99), ("max_ms", 1.0))} if durations else None
-    return {"size": size, "statuses": dict(sorted(answers.items())), "send_spread_ms": round(spread * 1000, 1), "latency": latency}
+    return {"size": size, "statuses": dict(sorted(answers.items())), "stalled": stalled, "send_spread_ms": round(spread * 1000, 1), "latency": latency}

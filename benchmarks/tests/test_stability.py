@@ -243,3 +243,123 @@ def test_burst_latency_percentiles():
     values = [float(index) for index in range(1, 1001)]
     assert (percentile(values, 0.5), percentile(values, 0.99), percentile(values, 1.0)) == (500.0, 990.0, 1000.0)
     assert percentile([7.0], 0.99) == 7.0
+
+
+NETSTAT = """TcpExt: SyncookiesSent ListenOverflows ListenDrops TCPBacklogDrop TCPAbortOnTimeout
+TcpExt: 0 7 9 1 2
+IpExt: InOctets
+IpExt: 100
+"""
+SNMP = """Ip: Forwarding
+Ip: 1
+Tcp: RtoAlgorithm ActiveOpens PassiveOpens AttemptFails EstabResets CurrEstab InErrs RetransSegs OutRsts
+Tcp: 1 10 2000 3 4 55 0 12 5
+"""
+
+
+def test_tcp_counters_are_read_from_proc(tmp_path):
+    from orchestrator.collect import counter_change, tcp_counters
+    (tmp_path / "netstat").write_text(NETSTAT)
+    (tmp_path / "snmp").write_text(SNMP)
+    found = tcp_counters(tmp_path)
+    assert found == {"SyncookiesSent": 0, "ListenOverflows": 7, "ListenDrops": 9, "TCPBacklogDrop": 1, "TCPAbortOnTimeout": 2,
+                     "ActiveOpens": 10, "PassiveOpens": 2000, "AttemptFails": 3, "EstabResets": 4, "CurrEstab": 55, "InErrs": 0, "RetransSegs": 12, "OutRsts": 5}
+    later = found | {"ListenOverflows": 17, "PassiveOpens": 3000, "CurrEstab": 40}
+    assert counter_change(found, later) == {"ListenOverflows": 10, "PassiveOpens": 1000, "CurrEstab": -15}
+    assert tcp_counters(tmp_path / "missing") is None and counter_change(None, later) is None
+
+
+def test_a_burst_names_the_step_where_requests_got_stuck():
+    import asyncio
+    from orchestrator import burst
+
+    async def scenario():
+        async def silent(reader, writer):
+            await reader.read(100)
+            await asyncio.sleep(5)
+            writer.close()
+
+        async def answer_then_close(reader, writer):
+            await reader.read(100)
+            writer.write(b"HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n")
+            await writer.drain()
+            writer.close()
+
+        quiet = await asyncio.start_server(silent, "127.0.0.1", 0)
+        talker = await asyncio.start_server(answer_then_close, "127.0.0.1", 0)
+        payload = b"GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n"
+        try:
+            hung = await burst._fire(f"http://127.0.0.1:{quiet.sockets[0].getsockname()[1]}", payload, 3, 0.3)
+            answered = await burst._fire(f"http://127.0.0.1:{talker.sockets[0].getsockname()[1]}", payload, 3, 2)
+        finally:
+            quiet.close()
+            talker.close()
+        return hung, answered
+
+    hung, answered = asyncio.run(scenario())
+    assert dict(hung[0]) == {"TimeoutError:no-answer": 3} and hung[2] == [] and hung[3] == 0
+    assert dict(answered[0]) == {"429": 3} and len(answered[2]) == 3 and answered[3] == 0
+
+
+def test_the_burst_repeat_option(tmp_path):
+    run = _run("correctness/exactness/bursts")
+    assert run.timing(Options())["burst_repeat"] == 20
+    assert run.timing(Options(burst_repeat=50))["burst_repeat"] == 50
+    with pytest.raises(catalogue.CatalogueError, match="--burst-repeat must be a whole number from 1 to 500"):
+        Options(burst_repeat=0)
+    bursts = [{"size": 1000, "statuses": {"200": 100, "429": 900}, "send_spread_ms": 5}] * 3
+    _write(tmp_path / "limited" / "bursts.json", bursts)
+    context = _context(tmp_path, run) | {"options": Options(burst_repeat=3)}
+    assert _after(context, "exactly-limit-allowed-per-burst").status == "PASS"
+
+
+def test_the_app_role_returns_its_log_from_an_offset(tmp_path):
+    from control.service import AppRole, RequestError
+    role = AppRole("127.0.0.1", 8000, "127.0.0.1", tmp_path)
+    assert role.log({}) == {"size": 0, "text": ""}
+    (tmp_path / "app.stderr").write_text("first line\nsecond line\n")
+    assert role.log({"offset": 0}) == {"size": 23, "text": "first line\nsecond line\n"}
+    assert role.log({"offset": 11}) == {"size": 23, "text": "second line\n"}
+    with pytest.raises(RequestError, match="offset must be a whole number"):
+        role.log({"offset": -1})
+
+
+def test_burst_runs_log_the_library_warnings():
+    run = _run("correctness/exactness/bursts")
+    from orchestrator.local import LocalTarget
+    assert runner.run_spec(run, LocalTarget())["log_warnings"] is True
+    assert runner.run_spec(_run("cost/check/allowed"), LocalTarget())["log_warnings"] is False
+
+
+def test_a_stalled_answer_keeps_its_status_and_is_counted_apart():
+    import asyncio
+    from orchestrator import burst
+
+    async def scenario():
+        async def status_then_stall(reader, writer):
+            await reader.read(100)
+            writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n")
+            await writer.drain()
+            await asyncio.sleep(5)
+            writer.close()
+
+        server = await asyncio.start_server(status_then_stall, "127.0.0.1", 0)
+        try:
+            return await burst._fire(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", b"GET / HTTP/1.1\r\n\r\n", 4, 0.3)
+        finally:
+            server.close()
+
+    statuses, _, durations, stalled = asyncio.run(scenario())
+    assert dict(statuses) == {"200": 4} and stalled == 4 and durations == []
+
+
+def test_stalled_answers_do_not_fail_exactness_but_are_reported(tmp_path):
+    run = _run("correctness/exactness/bursts")
+    bursts = [{"size": 1000, "statuses": {"200": 100, "429": 900}, "stalled": 0, "send_spread_ms": 5}] * 2
+    bursts.append({"size": 1000, "statuses": {"200": 100, "429": 900}, "stalled": 7, "send_spread_ms": 5})
+    _write(tmp_path / "limited" / "bursts.json", bursts)
+    result = _after(_context(tmp_path, run) | {"options": Options(burst_repeat=3)}, "exactly-limit-allowed-per-burst")
+    assert result.status == "PASS" and result.seen.endswith("; 7 answers in 1 bursts stalled on the way back (their status was received)")
+    bursts[2] = {"size": 1000, "statuses": {"200": 99, "429": 894, "TimeoutError:no-answer": 7}, "stalled": 0, "send_spread_ms": 5}
+    _write(tmp_path / "limited" / "bursts.json", bursts)
+    assert _after(_context(tmp_path, run) | {"options": Options(burst_repeat=3)}, "exactly-limit-allowed-per-burst").status == "FAIL"

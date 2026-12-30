@@ -392,8 +392,11 @@ def after_exactly_limit_allowed_per_burst(context : dict) :
     shape = context["run"].scenario["burst"]
     bursts = json.loads((context["directory"] / "limited" / "bursts.json").read_text())
     seen = [burst["statuses"] for burst in bursts]
-    expected = [{"200": shape["limit"], "429": shape["size"] - shape["limit"]}] * shape["repeat"]
-    return expected == seen, f"{shape['repeat']} bursts of {shape['size']}, each with exactly {shape['limit']} allowed and the rest rejected", json.dumps(seen)
+    repeat = context["run"].timing(context["options"])["burst_repeat"]
+    expected = [{"200": shape["limit"], "429": shape["size"] - shape["limit"]}] * repeat
+    stalled = sum(burst.get("stalled", 0) for burst in bursts)
+    note = f"; {stalled} answers in {sum(1 for burst in bursts if burst.get('stalled'))} bursts stalled on the way back (their status was received)" if stalled else ""
+    return expected == seen, f"{repeat} bursts of {shape['size']}, each with exactly {shape['limit']} allowed and the rest rejected", json.dumps(seen) + note
 
 
 def _segments(context : dict) -> list[dict] :
