@@ -23,6 +23,7 @@ def latest_runs(summaries : list[dict]) -> tuple[list[dict], list[dict]] :
 
 def build_parser() -> argparse.ArgumentParser :
     parser = argparse.ArgumentParser(prog="report", description="Build the performance report from the fetched benchmark sessions.")
+    parser.add_argument("run_ids", nargs="*", help="the sessions to use, by run id (default: every session in the --from folder)")
     parser.add_argument("--from", dest="source", type=Path, default=BENCHMARKS / "results" / "cloud", help="the folder holding one folder per session (default: results/cloud)")
     parser.add_argument("--out", type=Path, default=None, help=f"where to write the report (default: results/{LIBRARY_VERSION}, or results/draft with --allow-unclean)")
     parser.add_argument("--format", choices=("markdown", "html", "both"), default="both", help="the pages to write (default: both)")
@@ -32,7 +33,11 @@ def build_parser() -> argparse.ArgumentParser :
 
 def main(argv : list[str] | None = None) -> int :
     args = build_parser().parse_args(argv)
-    found = sessions.discover(args.source)
+    missing = [run_id for run_id in args.run_ids if not (args.source / run_id).is_dir()]
+    if missing :
+        print(f"report: no session folder for {', '.join(missing)} in {args.source}", file=sys.stderr)
+        return 2
+    found = sessions.discover(args.source, args.run_ids)
     if not found :
         print(f"report: no sessions in {args.source}", file=sys.stderr)
         return 2

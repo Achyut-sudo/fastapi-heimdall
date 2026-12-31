@@ -25,9 +25,13 @@ def _read(path : Path) -> dict | None :
         return None
 
 
-def discover(results : Path) -> list[Session] :
+def discover(results : Path, run_ids : list[str] | None = None) -> list[Session] :
     sessions = []
-    for directory in sorted(path for path in results.iterdir() if path.is_dir()) if results.exists() else [] :
+    if run_ids :
+        directories = [results / run_id for run_id in run_ids]
+    else :
+        directories = sorted(path for path in results.iterdir() if path.is_dir()) if results.exists() else []
+    for directory in directories :
         environments = sorted(directory.glob("sessions/*/environment.json"))
         source = _read(directory / "source.json") or {}
         environment = _read(environments[-1]) if environments else None

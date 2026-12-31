@@ -237,3 +237,16 @@ def test_every_rate_run_shows_the_maximum_measured_for_its_set_up(tmp_path):
     found = {item["path"]: item for item in compute.run_summaries(used[0])}
     assert found["load/rate/near-saturation/redis/w1-r80"]["maximum_rps"] == 2800
     assert second.exists()
+
+
+def test_the_sessions_can_be_chosen_by_run_id(tmp_path, capsys):
+    for run_id in ("r1", "r2", "r3"):
+        make_session(tmp_path / "cloud", run_id)
+    out = tmp_path / "out"
+    assert cli.main(["r1", "r3", "--from", str(tmp_path / "cloud"), "--out", str(out), "--format", "markdown"]) == 0
+    used = [item["run_id"] for item in json.loads((out / "summary.json").read_text())["sessions"]["used"]]
+    assert used == ["r1", "r3"]
+    assert cli.main(["r1", "r9", "--from", str(tmp_path / "cloud"), "--out", str(out)]) == 2
+    assert "no session folder for r9" in capsys.readouterr().err
+    assert cli.main(["--from", str(tmp_path / "cloud"), "--out", str(out), "--format", "markdown"]) == 0
+    assert len(json.loads((out / "summary.json").read_text())["sessions"]["used"]) == 3
