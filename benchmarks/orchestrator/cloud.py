@@ -56,6 +56,11 @@ class CloudTarget(Target) :
             raise TargetError(f"this cloud set-up has no {storage}")
         return self.storages[storage]
 
+    def round_trip_addresses(self, storages : set[str]) -> dict[str, tuple[str, int]] :
+        from urllib.parse import urlsplit
+        parts = urlsplit(self.app_control)
+        return {"app": (parts.hostname, parts.port)} | super().round_trip_addresses(storages)
+
     def start_redis(self, timeout : float = 120.0) -> None :
         for storage in self.storages :
             deadline = time.monotonic() + timeout

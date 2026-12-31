@@ -557,12 +557,18 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
     CPUs in the region, 12 per session) allows two at once, which brings phase 1 to
     about 10 hours. Considered: OpenTofu workspaces (one selected workspace shared by
     every process) and running the sessions one after another (about 22 hours).
-27. **The report writes Markdown, HTML or both (`--format`).** The Markdown page holds
-    the tables, for the docs site and the repository; the HTML page holds the same
-    tables and charts of the latencies (cost per request, throughput against
-    concurrency, latency at a fixed rate, the soak, the failover). Where each is shown
-    is decided later. Considered: Markdown only (no charts) and HTML only (apart from
-    the docs site).
+27. **The report writes Markdown, HTML or both (`--format`).** `performance.md` holds
+    the tables, for the repository (GitHub strips SVG from Markdown);
+    `performance-site.md` holds the same tables with the charts as inline SVG, each
+    above its table, for the docs site (its stylesheet colours them in the site's light
+    and dark themes); the HTML page holds the tables and charts on its own (cost per
+    request, throughput against concurrency, latency at a fixed rate, the soak, every
+    5 seconds of each failover). Every table carries the notes a reader needs (terms,
+    scenario names, placement, outages, checks, reruns). `--from-summary` rebuilds the
+    pages from a saved `summary.json`, which keeps everything the pages show (including
+    excluded sessions' source and every session's versions). Considered: Markdown only
+    (no charts), HTML only, the HTML page embedded in the docs site (a page in a page,
+    outside the site's theme) and the charts as images (not themed, 12 more files).
 28. **Only the report and `summary.json` (every number it shows) are committed** to
     `results/0.1.0/`; the raw per-run files stay in `results/cloud/` (git-ignored) and
     are kept as an archive outside git. Considered: committing every raw file (fully
@@ -576,6 +582,24 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
     frozen Redis; (c) `wrk` and `wrk2` wait 10 seconds for an answer instead of their
     default 2, so a request slowed by an overloaded app (concurrency 200 on 1 worker,
     with or without the limiter) is measured as latency, not counted as an error.
+30. **The 3 VMs of a session are placed together, and the distance is measured.** A
+    compact placement policy (`collocation = "COLLOCATED"`) puts them close together,
+    since one session of the first full run had its machines further apart (the
+    endpoint without the limiter answered in 0.86 ms at concurrency 1, against 0.16 ms
+    in the others), so its tables could not be compared directly with the rest. At the
+    start of each session, the load VM measures the median time to open a TCP
+    connection to the app and to each Redis (50 each), which the report's Sessions
+    table shows. If Google has no room for the VMs together, `up` fails before any run
+    and is retried. Memorystore is not a VM, so its distance can still vary; the
+    measurement shows by how much. Considered: placement only (no proof it worked) and
+    measuring only (the mismatch could recur).
+31. **The rerun of phase 1 is two sessions, in parallel:** `configuration` alone (about
+    8 h 55 min, no Memorystore), and `cost`, `features`, `correctness`, `load` and
+    `stability` together (about 11 h 40 min), at full length so the figures stay
+    comparable with the first run. The whole rerun takes about 11 h 40 min, and only
+    one session pays for Memorystore. Considered: `configuration` with `stability`
+    against the rest (25 minutes sooner, but Memorystore in both sessions) and
+    `--profile half` (about 6 hours, but less data behind each figure).
 
 ## Open questions
 

@@ -27,7 +27,7 @@ def _cell_md(text : str) -> str :
     return text.replace("|", "\\|").replace("\n", " ")
 
 
-def markdown(tables : list[Table], generated : str, draft : bool) -> str :
+def markdown(tables : list[Table], generated : str, draft : bool, drawn : dict[str, list[str]] | None = None) -> str :
     lines = [f"# {TITLE}", ""]
     if draft :
         lines += ["> **Draft:** this report includes sessions that ran uncommitted or local code. It is for checking only, not for publishing.", ""]
@@ -35,6 +35,8 @@ def markdown(tables : list[Table], generated : str, draft : bool) -> str :
     lines += ["## How to read this report", ""] + [f"- **{term}:** {meaning}" for term, meaning in READING] + [""]
     for table in tables :
         lines += [f"## {table.title}", "", table.intro, ""]
+        for chart in (drawn or {}).get(table.key, []) :
+            lines += [f"<div class=\"heimdall-chart\">{chart}</div>", ""]
         if table.rows :
             lines.append("| " + " | ".join(table.headers) + " |")
             lines.append("|" + "|".join(" --- " for _ in table.headers) + "|")

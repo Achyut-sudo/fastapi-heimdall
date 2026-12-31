@@ -14,6 +14,7 @@ BURST_NOTE = "p50 and Slowest p99 are the times from sending a request to its an
 OUTAGE_NOTE = "FAIL_CLOSED refuses requests with 503 while Redis cannot be reached; FAIL_OPEN allows them. The socket timeout is how long redis-py waits for Redis before giving up (none: it waits until the connection fails). Same process, keys again: after the outage, the same app process (no restart) counts in Redis again. A p99 of 0.00 ms means no latency was recorded: the requests waited until the load generator's 10 s timeout."
 CHECK_NOTE = "SKIP is a check that does not apply, such as a Redis key check on in-memory storage. INFO is reported, not judged, such as in-memory storage's memory growth over the soak."
 REPLACED_NOTE = "NOT CHECKED: the first run's checks could not judge its results. FAIL: a check failed. In both cases the run was measured again after a fix to the benchmark, and only the rerun is used."
+ROUND_TRIP_NOTE = "Round trip: the median time for the load generator to open a TCP connection to the app and to each Redis, measured at the start of the session: the network distance between the machines. Sessions with similar round trips can be compared directly."
 PLACEMENT_NOTE = "Absolute times at concurrency 1 include the network time between the VMs, which depends on where Google placed them and differs between sessions: compare the Added columns across tables and sessions, not the absolute ones."
 
 
@@ -246,12 +247,20 @@ def checks_table(summaries : list[dict]) -> Table :
 
 
 def sessions_table(used : list, excluded : list) -> Table :
-    table = Table("sessions", "Sessions", "Every session found, and whether its results are used.", ["Session", "Used", "Code", "Reason"])
+    table = Table("sessions", "Sessions", "Every session found, and whether its results are used.", ["Session", "Used", "Code", "Round trip (ms)", "Reason"])
     for session in used :
-        table.rows.append([session.run_id, "yes", f"{session.source.get('kind')} {session.source.get('commit', '')[:12]}", ""])
+        table.rows.append([session.run_id, "yes", f"{session.source.get('kind')} {session.source.get('commit', '')[:12]}", round_trip(session.environment.get("round_trip_ms")), ""])
     for session in excluded :
-        table.rows.append([session.run_id, "no", f"{session.source.get('kind', '?')} {session.source.get('commit', '')[:12]}", "; ".join(session.problems)])
+        table.rows.append([session.run_id, "no", f"{session.source.get('kind', '?')} {session.source.get('commit', '')[:12]}", "-", "; ".join(session.problems)])
+    if any(row[3] != "-" for row in table.rows) :
+        table.notes.append(ROUND_TRIP_NOTE)
     return table
+
+
+def round_trip(found : dict | None) -> str :
+    if not found :
+        return "-"
+    return ", ".join(f"{'app' if name == 'app' else storage(name)} {ms(value)}" for name, value in sorted(found.items(), key=lambda item : (item[0] != "app", STORAGE_ORDER.get(item[0], 9))))
 
 
 def environment_table(used : list) -> Table | None :

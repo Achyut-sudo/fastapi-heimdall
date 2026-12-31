@@ -40,13 +40,23 @@ locals {
   }
 }
 
+resource "google_compute_resource_policy" "together" {
+  name   = local.name
+  region = var.region
+  group_placement_policy {
+    collocation = "COLLOCATED"
+    vm_count    = length(local.vms)
+  }
+}
+
 resource "google_compute_instance" "bench" {
-  for_each     = local.vms
-  name         = "${local.name}-${each.key}"
-  machine_type = var.machine_type
-  zone         = var.zone
-  tags         = ["${local.name}-${each.key}"]
-  labels       = local.labels
+  for_each          = local.vms
+  name              = "${local.name}-${each.key}"
+  machine_type      = var.machine_type
+  zone              = var.zone
+  tags              = ["${local.name}-${each.key}"]
+  labels            = local.labels
+  resource_policies = [google_compute_resource_policy.together.id]
 
   boot_disk {
     initialize_params {

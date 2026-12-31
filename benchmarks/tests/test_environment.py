@@ -24,6 +24,9 @@ class Target:
             raise ConnectionError("refused")
         return self._redis
 
+    def round_trip_addresses(self, storages):
+        return {}
+
     def app_usage(self):
         return {"processes": 1, "cpu_seconds": 1.0, "rss_kb": 100}
 
@@ -143,3 +146,23 @@ def test_the_environment_refuses_another_python(monkeypatch):
 def test_the_vms_pin_the_same_python():
     assert environment.PYTHON == "3.14"
     assert f"UV_PYTHON={environment.PYTHON}" in (environment.BENCHMARKS / "infra" / "scripts" / "common.sh").read_text()
+
+
+def test_a_round_trip_is_the_median_time_to_open_a_connection_and_none_when_refused():
+    import socket
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(64)
+    port = listener.getsockname()[1]
+    try:
+        measured = environment.connect_ms("127.0.0.1", port, count=5)
+    finally:
+        listener.close()
+    assert measured is not None and 0 <= measured < 100
+    assert environment.connect_ms("127.0.0.1", port, count=1) is None
+
+
+def test_the_cloud_target_measures_the_app_and_every_storage():
+    from orchestrator.cloud import CloudTarget
+    target = CloudTarget({"app_control": "http://10.8.0.2:9000", "redis_control": "http://10.8.0.3:9000", "storages": {"redis": "redis://10.8.0.3:6379/0", "memorystore-tls": "rediss://:x@10.9.0.4:6378/0"}})
+    assert target.round_trip_addresses({"redis", "memorystore-tls"}) == {"app": ("10.8.0.2", 9000), "memorystore-tls": ("10.9.0.4", 6378), "redis": ("10.8.0.3", 6379)}

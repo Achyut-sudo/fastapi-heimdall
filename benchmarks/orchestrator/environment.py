@@ -4,6 +4,8 @@ import os
 import platform
 import re
 import shutil
+import socket
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -17,6 +19,7 @@ REPOSITORY = "https://github.com/Achyut-sudo/fastapi-heimdall.git"
 PYTHON = "3.14"
 PACKAGES = ("fastapi-heimdall", "fastapi", "starlette", "pydantic", "redis", "uvicorn", "httpx", "pytest")
 SUITE_REDIS_DB = 14
+ROUND_TRIPS = 50
 RELEASE_COMMITS = {"0.1.0": "01057ca8d13a3ee8da43abb6d5946b7b09415511"}
 _SUMMARY = re.compile(r"(\d+) (passed|failed|skipped|errors?|xfailed|xpassed|deselected)")
 
@@ -78,8 +81,26 @@ def record(library_version : str, target, tools : set[str], uses_redis : bool, s
                 environment["redis"][storage] = {"version": info["redis_version"], "url": _without_password(target.redis_url(storage))}
             except Exception as error :
                 problems.append(f"{storage} at {_without_password(target.redis_url(storage))} is not reachable: {type(error).__name__}: {error}")
+    environment["round_trip_ms"] = round_trips(target, set(storages or {"redis"}) if uses_redis else set())
     environment["problems"] = problems
     return environment
+
+
+def connect_ms(host : str, port : int, count : int = ROUND_TRIPS) -> float | None :
+    times = []
+    for _ in range(count) :
+        start = time.perf_counter()
+        try :
+            with socket.create_connection((host, port), timeout=2) :
+                pass
+        except OSError :
+            return None
+        times.append((time.perf_counter() - start) * 1000)
+    return round(statistics.median(times), 3)
+
+
+def round_trips(target, storages : set[str]) -> dict[str, float | None] :
+    return {name: connect_ms(host, port) for name, (host, port) in target.round_trip_addresses(storages).items()}
 
 
 def _without_password(url : str) -> str :

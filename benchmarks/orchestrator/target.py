@@ -26,6 +26,14 @@ class Target :
             return f"{tool} is not installed on this machine"
         return None
 
+    def round_trip_addresses(self, storages : set[str]) -> dict[str, tuple[str, int]] :
+        from urllib.parse import urlsplit
+        found = {}
+        for storage in sorted(storages) :
+            parts = urlsplit(self.redis_url(storage))
+            found[storage] = (parts.hostname, parts.port or 6379)
+        return found
+
     def redis_client(self, storage : str = "redis") :
         import redis
         return redis.Redis.from_url(self.redis_url(storage))

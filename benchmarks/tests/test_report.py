@@ -191,7 +191,7 @@ def test_a_draft_is_never_written_to_the_published_folder(tmp_path, capsys):
 
 def test_the_format_flag_chooses_the_pages(tmp_path):
     make_session(tmp_path / "cloud", "r1")
-    for choice, expected in (("markdown", {"performance.md", "summary.json"}), ("html", {"performance.html", "summary.json"}), ("both", {"performance.md", "performance.html", "summary.json"})):
+    for choice, expected in (("markdown", {"performance.md", "performance-site.md", "summary.json"}), ("html", {"performance.html", "summary.json"}), ("both", {"performance.md", "performance-site.md", "performance.html", "summary.json"})):
         out = tmp_path / choice
         assert cli.main(["--from", str(tmp_path / "cloud"), "--out", str(out), "--format", choice]) == 0
         assert {path.name for path in out.iterdir()} == expected
@@ -281,3 +281,26 @@ def test_a_group_on_machines_further_apart_is_named_with_its_figures():
     summaries = [run("configuration", 0.85), run("configuration", 0.86), run("cost", 0.15), run("load", 0.16)]
     assert "about 0.86 ms here, against 0.16 ms" in tables.placement_gap(summaries, "configuration")
     assert tables.placement_gap(summaries, "cost") is None
+
+
+def test_a_report_rebuilt_from_its_summary_is_the_same_report(tmp_path):
+    make_session(tmp_path / "cloud", "r1")
+    assert cli.main(["--from", str(tmp_path / "cloud"), "--out", str(tmp_path / "first")]) == 0
+    assert cli.main(["--from-summary", str(tmp_path / "first" / "summary.json"), "--out", str(tmp_path / "again")]) == 0
+    for name in ("performance.md", "performance-site.md", "performance.html"):
+        first, again = ((tmp_path / folder / name).read_text().split("\n") for folder in ("first", "again"))
+        assert [line for line in first if "Generated" not in line] == [line for line in again if "Generated" not in line]
+
+
+def test_the_site_page_carries_the_charts_and_the_plain_page_does_not(tmp_path):
+    make_session(tmp_path / "cloud", "r1")
+    assert cli.main(["--from", str(tmp_path / "cloud"), "--out", str(tmp_path / "out")]) == 0
+    site, plain = ((tmp_path / "out" / name).read_text() for name in ("performance-site.md", "performance.md"))
+    assert site.count('<div class="heimdall-chart"><svg') == 5 and "<svg" not in plain
+    assert cli.main(["--from-summary", str(tmp_path / "missing.json")]) == 2
+
+
+def test_each_session_shows_its_measured_round_trip_and_older_ones_a_dash():
+    found = tables.round_trip({"memorystore": 0.41, "app": 0.05, "redis": 0.06})
+    assert found == "app 0.05, Redis VM 0.06, Memorystore 0.41"
+    assert tables.round_trip(None) == "-"
