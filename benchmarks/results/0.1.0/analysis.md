@@ -4,6 +4,15 @@
 
 fastapi-heimdall 0.1.0 adds about 0.13 ms per request with in-memory storage, 0.35 ms with Redis in the same zone and 0.75 ms with Memorystore; it allowed exactly the limit in every burst of 1000 simultaneous requests, stayed flat over 45 minutes on Redis, and handled every Redis outage as documented. All 253 runs passed their behaviour checks. The figures come from Google Cloud (app, Redis and load generator on separate c3-standard-4 machines) with an endpoint that does no work, so they show the limiter's cost at its largest share.
 
+## How to read this document
+
+- **p50, p99:** half of the requests were answered faster than p50, and 99 % faster than p99: p99 is the slowest 1 %.
+- **with, without:** the same endpoint with the limiter and without it, measured in the same run; **added** is with minus without, the limiter's own cost.
+- **Concurrency:** the requests in flight at once. At 1 nothing waits, so the times are the limiter's cost; at 50 or 200 the app is full and the times include queueing.
+- **Workers:** the uvicorn worker processes, on the app's machine with 4 CPUs.
+- **Storage:** memory (inside the app's process), Redis VM (Redis on its own machine in the same zone), Memorystore (Google's managed Redis), with or without TLS.
+- **FAIL_OPEN, FAIL_CLOSED:** what the limiter does when Redis cannot be reached: allow the request, or refuse it with 503.
+
 ## At a glance
 
 | Question | Answer |
@@ -19,7 +28,7 @@ fastapi-heimdall 0.1.0 adds about 0.13 ms per request with in-memory storage, 0.
 | Latency at a realistic load? | at 80 % of the limited maximum: p50 +1 to 2.5 ms, p99 about 5 to 6 ms |
 | Is it exact under contention? | yes: 100 of 100 bursts of 1000 simultaneous requests allowed exactly 100 |
 | Is it stable over time? | with Redis, yes: memory and keys flat over 45 minutes; in-memory storage grew x1.89 with distinct callers |
-| What happens when Redis fails? | as documented: FAIL_OPEN allows, FAIL_CLOSED refuses with 503; recovery immediate, without a restart |
+| What happens when Redis fails? | as documented: FAIL_OPEN allows, FAIL_CLOSED refuses with 503; recovery immediate, without a restart; a Memorystore failover stalls the app for up to about 5 s |
 | What should users set? | a short socket timeout (a frozen Redis without one hangs requests) and a larger or blocking connection pool |
 
 ## Correctness
@@ -150,6 +159,10 @@ Only the number of policies and rules on an endpoint changes the cost noticeably
 
 Every other setting stays within about 0.1 ms of the reference (+0.25 to 0.48 ms on Redis), which is close to the measuring noise at concurrency 1. The table holds every configuration scenario; the "without" column differs where FastAPI itself does more work for the endpoint (body field, dependency, path, query).
 
+The configuration scenarios ran on machines placed further apart than the other sections: at concurrency 1 the endpoint without the limiter answers in about 0.86 ms here, against 0.16 ms elsewhere. That lowers their absolute times and requests/s at concurrency 1, but the added times are comparable with the other sections.
+
+The scenario names: **policies-rules/PxR** is P policies of R rules each; **identity-source** is where the caller's identity comes from; **identity-resolver** is a custom resolver; **identity-combination** is an identity of 1 to 5 parts (`IP | header | ...`); **identity-value-size** is the size of the identity's value; **action** is the action applied, **idle** (configured, never reached) or **triggered** (one caller exceeds the limit, so the action is applied); **budget** is the policy as an endpoint limit, or as a `Budget` on 1 or 5 endpoints sharing one count; **exempt** is no exempt function, or one (sync or async) returning False (every request counted) or True (never counted); **key-format** is short or long Redis keys.
+
 | Scenario | Added p50, memory (ms) | Added p50, Redis VM (ms) | Req/s at concurrency 50, Redis VM, with / without |
 | --- | --- | --- | --- |
 | identity-source/ip (the reference) | +0.17 | +0.29 | 2,873 / 8,829 |
@@ -256,7 +269,19 @@ Each outage ran under load with 4 workers and 50 connections, with redis-py's so
 
 - **A stopped Redis is cheap:** the connection is refused at once, so the app keeps answering at almost full speed, all 503 or all 200 depending on the mode.
 - **A frozen Redis is the dangerous case:** with a 0.5 s timeout every request waits 0.5 s and then gets its answer (95 req/s); with no timeout, requests hang until the client gives up (576 hit the load generator's 10 s timeout). Always set a socket timeout.
-- **A Memorystore failover is a short blip:** with FAIL_CLOSED about 1,300 to 1,500 requests were refused over 5 to 15 s of a roughly 55 s failover; with FAIL_OPEN nothing was refused, though the 0.5 s timeout shows in p99 while the primary switches.
+- **A Memorystore failover is a stall of up to about 5 seconds, whatever the policy:** while the primary switches, the app answers far fewer requests. FAIL_CLOSED refused about 1,300 to 1,500 requests in that time; FAIL_OPEN refused none, but answered as few as 432 requests in 5 s. The policy only decides whether the requests answered during the stall are allowed or refused.
+
+The worst 5 seconds of each failover, against about 34,000 to 36,000 requests answered in every other 5 seconds:
+
+| Failover | Requests answered | Refused (503) | Share refused |
+| --- | --- | --- | --- |
+| FAIL_CLOSED, 0.5 s timeout, 20–25 s | 24,135 | 190 | 0.8 % |
+| FAIL_CLOSED, 0.5 s timeout, 15–20 s | 33,341 | 1,269 | 3.8 % |
+| FAIL_CLOSED, no timeout | 3,197 | 1,282 | 40.1 % |
+| FAIL_OPEN, 0.5 s timeout | 432 | 0 | 0 % |
+| FAIL_OPEN, no timeout | 20,365 | 0 | 0 % |
+
+The socket timeout did not make the stall shorter: the deepest dips came both with and without it, depending on when the switch fell in the 5-second slices. Every 5 seconds of each failover is in the full report.
 
 ## Recommendations
 
@@ -284,7 +309,7 @@ Each outage ran under load with 4 workers and 50 connections, with redis-py's so
 | Load | `wrk` for maximum throughput, `wrk2` for fixed rates, raw sockets for bursts; 10 s request timeout |
 | Repeats | each figure is the median of 3 runs after a warm-up (configuration: 30 s each; the rest: 60 s) |
 | Checks | before and after each run, the limiter's behaviour is checked; a run with a failed check is marked FAIL |
-| Data | 253 runs from 7 sessions on 30 and 31 December 2026; 11 runs were rerun after fixes to the checks, and the rerun replaced the first |
+| Data | 253 runs from 7 sessions on 30 and 31 December 2026; 11 runs were rerun after fixes to the benchmark, and the rerun replaced the first: 6 whose key checks looked after the keys had expired (NOT CHECKED), 3 at concurrency 200 that failed because the load generator's 2 s timeout counted slow answers as errors, and 2 failovers measured again across their whole length |
 
 ## Read with care
 

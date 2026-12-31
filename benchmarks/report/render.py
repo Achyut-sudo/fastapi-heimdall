@@ -1,7 +1,7 @@
 import html
 import statistics
 
-from report.tables import STORAGE_ORDER, Table, storage
+from report.tables import STORAGE_ORDER, Table, failover_key, failover_title, failovers, slice_label, storage
 
 TITLE = "fastapi-heimdall 0.1.0: performance"
 LEAD = (
@@ -11,6 +11,16 @@ LEAD = (
     "The endpoint itself does nothing, so the figures show the limiter's own cost at its largest share: "
     "in an endpoint with real work, the same added milliseconds are a far smaller share."
 )
+
+READING = [
+    ("p50, p99", "half of the requests were answered faster than p50, and 99 % faster than p99: p99 is the slowest 1 %."),
+    ("with, without", "the same endpoint with the limiter and without it, measured in the same run; Added is with minus without, the limiter's own cost."),
+    ("Concurrency", "the requests in flight at once. At 1 nothing waits, so the times are the limiter's cost; at 50 or 200 the app is full and the times include queueing."),
+    ("Workers", "the uvicorn worker processes, on the app's machine with 4 CPUs."),
+    ("Requests/s", "the requests answered per second at full speed; Change compares it with the endpoint without the limiter."),
+    ("Storage", "memory (inside the app's process), Redis VM (Redis on its own machine in the same zone), Memorystore (Google's managed Redis), with or without TLS."),
+    ("Checks", "PASS means the limiter behaved correctly in that run (see Behaviour checks); a row marked * had repeats more than 10 % apart."),
+]
 
 
 def _cell_md(text : str) -> str :
@@ -22,6 +32,7 @@ def markdown(tables : list[Table], generated : str, draft : bool) -> str :
     if draft :
         lines += ["> **Draft:** this report includes sessions that ran uncommitted or local code. It is for checking only, not for publishing.", ""]
     lines += [LEAD, "", f"Generated {generated}. How the benchmark works: `benchmarks/PLAN.md`.", ""]
+    lines += ["## How to read this report", ""] + [f"- **{term}:** {meaning}" for term, meaning in READING] + [""]
     for table in tables :
         lines += [f"## {table.title}", "", table.intro, ""]
         if table.rows :
@@ -166,13 +177,13 @@ def charts(summaries : list[dict]) -> dict[str, list[str]] :
         segments = max(summary["soak"]["segments"] for summary in soak)
         series = [{"name": storage(summary["storage"]), "values": summary["soak"]["p99_by_segment"], "colour": STORAGE_ORDER.get(summary["storage"], 0)} for summary in sorted(soak, key=lambda item : STORAGE_ORDER.get(item["storage"], 9))]
         found["soak"] = [line_chart("p99 over the 45-minute soak, per 5-minute segment", [str((index + 1) * 5) for index in range(segments)], series, "p99 (ms)", "minutes into the soak (end of each segment)")]
-    failovers = [summary for summary in summaries if summary["kind"] == "outage" and "failover" in summary.get("outage_result", {})]
-    for summary in failovers :
+    for summary in failovers(summaries) :
         timeline = summary["outage_result"]["failover"]["timeline"]
-        labels = [str(entry["slice"] * 5) for entry in timeline]
-        series = [{"name": "refused (503)", "values": [entry["statuses"].get("503", 0) for entry in timeline], "colour": 3}]
-        timeout = "no socket timeout" if summary["socket_timeout"] is None else f"{summary['socket_timeout']} s timeout"
-        found.setdefault("outages", []).append(line_chart(f"{storage(summary['storage'])} failover, {summary['name'].rsplit('/', 1)[1]}, {timeout}: requests refused per 5 s", labels, series, "requests refused", "seconds into the failover"))
+        labels = [slice_label(entry) for entry in timeline]
+        series = [{"name": "answered", "values": [sum(entry["statuses"].values()) for entry in timeline], "colour": 0}]
+        if not summary["name"].endswith("fail-open") :
+            series.append({"name": "refused (503)", "values": [entry["statuses"].get("503", 0) for entry in timeline], "colour": 3})
+        found[failover_key(summary)] = [line_chart(failover_title(summary), labels, series, "requests per 5 s", "seconds into the failover")]
     return found
 
 
@@ -189,6 +200,7 @@ p { color: var(--fg); max-width: 760px; } .muted { color: var(--muted); } .draft
 .scroll { overflow-x: auto; } table { border-collapse: collapse; font-size: 13px; margin: 8px 0 4px; }
 th, td { border-bottom: 1px solid var(--rule); padding: 6px 10px; text-align: left; vertical-align: top; white-space: nowrap; }
 th { background: var(--head); font-weight: 600; } td.wrap { white-space: normal; min-width: 260px; }
+.reading { max-width: 760px; padding-left: 20px; } .reading li { margin: 4px 0; }
 svg { width: 100%; max-width: 760px; height: auto; display: block; margin: 16px 0; font-family: inherit; }
 svg .title { font-size: 15px; font-weight: 600; fill: var(--fg); } svg .tick, svg .legend, svg .value { font-size: 12px; fill: var(--muted); }
 svg .axis { font-size: 12px; fill: var(--muted); } svg .grid { stroke: var(--grid); }
@@ -205,6 +217,7 @@ def html_page(tables : list[Table], summaries : list[dict], generated : str, dra
     if draft :
         parts.append("<p class='draft'><strong>Draft:</strong> this report includes sessions that ran uncommitted or local code. It is for checking only, not for publishing.</p>")
     parts += [f"<p>{html.escape(LEAD)}</p>", f"<p class='muted'>Generated {html.escape(generated)}. How the benchmark works: <code>benchmarks/PLAN.md</code>.</p>"]
+    parts += ["<h2>How to read this report</h2><ul class='reading'>"] + [f"<li><strong>{html.escape(term)}:</strong> {html.escape(meaning)}</li>" for term, meaning in READING] + ["</ul>"]
     for table in tables :
         parts += [f"<h2>{html.escape(table.title)}</h2>", f"<p>{html.escape(table.intro)}</p>"]
         parts += drawn.get(table.key, [])

@@ -168,6 +168,18 @@ def test_both_pages_show_the_same_tables_and_the_html_draws_the_charts(tmp_path)
         assert table.title in html and f"## {table.title}" in page
 
 
+def test_a_failover_is_shown_every_5_seconds_with_the_requests_answered_and_refused(tmp_path):
+    make_session(tmp_path, "r1")
+    used, excluded = _sessions(tmp_path)
+    summaries = compute.run_summaries(used[0])
+    built = {table.key: table for table in tables.build(summaries, used, excluded)}
+    failover = built["failover:stability/outage/fail-closed/memorystore/w4-c50/timeout-0.5s/failover"]
+    assert failover.title == "Memorystore failover, FAIL_CLOSED, 0.5 s socket timeout: every 5 seconds"
+    assert failover.rows == [["0–5", "37,000", "37,000", "0", "0.0 %"], ["5–10", "33,000", "32,000", "1,000", "3.0 %"]]
+    chart = render.charts(summaries)[failover.key][0]
+    assert "answered" in chart and "refused (503)" in chart and "requests per 5 s" in chart
+
+
 def test_a_draft_is_never_written_to_the_published_folder(tmp_path, capsys):
     make_session(tmp_path / "cloud", "r1", source={"kind": "local", "commit": "x", "dirty": True})
     assert cli.main(["--from", str(tmp_path / "cloud"), "--out", str(cli.BENCHMARKS / "results" / cli.LIBRARY_VERSION), "--allow-unclean"]) == 2
@@ -250,3 +262,22 @@ def test_the_sessions_can_be_chosen_by_run_id(tmp_path, capsys):
     assert "no session folder for r9" in capsys.readouterr().err
     assert cli.main(["--from", str(tmp_path / "cloud"), "--out", str(out), "--format", "markdown"]) == 0
     assert len(json.loads((out / "summary.json").read_text())["sessions"]["used"]) == 3
+
+
+def test_the_report_explains_its_terms_and_every_table_that_needs_it(tmp_path):
+    make_session(tmp_path, "r1")
+    used, excluded = _sessions(tmp_path)
+    summaries = compute.run_summaries(used[0])
+    built = {table.key: table for table in tables.build(summaries, used, excluded)}
+    page = render.markdown(list(built.values()), "2026-12-30 09:00 UTC", draft=False)
+    assert "## How to read this report" in page and "- **p50, p99:**" in page
+    assert tables.RATE_NOTE in built["rate"].notes and tables.BURST_NOTE in built["bursts"].notes and tables.OUTAGE_NOTE in built["outages"].notes
+    assert "How to read this report" in render.html_page(list(built.values()), summaries, "2026-12-30 09:00 UTC", draft=False)
+
+
+def test_a_group_on_machines_further_apart_is_named_with_its_figures():
+    def run(group, p50):
+        return {"kind": "steady", "group": group, "load": ["concurrency", 1], "baseline": {"p50": p50}}
+    summaries = [run("configuration", 0.85), run("configuration", 0.86), run("cost", 0.15), run("load", 0.16)]
+    assert "about 0.86 ms here, against 0.16 ms" in tables.placement_gap(summaries, "configuration")
+    assert tables.placement_gap(summaries, "cost") is None

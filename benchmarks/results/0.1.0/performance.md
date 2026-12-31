@@ -2,7 +2,17 @@
 
 Measured on Google Cloud with three separate machines (the app, Redis, the load generator; c3-standard-4, one zone), the released package from PyPI, and every number checked for correct behaviour before it counts. Each figure is the median of 3 runs (configuration: 3 runs of 30 s; the rest: 3 runs of 60 s), after a warm-up. The endpoint itself does nothing, so the figures show the limiter's own cost at its largest share: in an endpoint with real work, the same added milliseconds are a far smaller share.
 
-Generated 2026-12-31 11:01 UTC. How the benchmark works: `benchmarks/PLAN.md`.
+Generated 2026-12-31 12:16 UTC. How the benchmark works: `benchmarks/PLAN.md`.
+
+## How to read this report
+
+- **p50, p99:** half of the requests were answered faster than p50, and 99 % faster than p99: p99 is the slowest 1 %.
+- **with, without:** the same endpoint with the limiter and without it, measured in the same run; Added is with minus without, the limiter's own cost.
+- **Concurrency:** the requests in flight at once. At 1 nothing waits, so the times are the limiter's cost; at 50 or 200 the app is full and the times include queueing.
+- **Workers:** the uvicorn worker processes, on the app's machine with 4 CPUs.
+- **Requests/s:** the requests answered per second at full speed; Change compares it with the endpoint without the limiter.
+- **Storage:** memory (inside the app's process), Redis VM (Redis on its own machine in the same zone), Memorystore (Google's managed Redis), with or without TLS.
+- **Checks:** PASS means the limiter behaved correctly in that run (see Behaviour checks); a row marked * had repeats more than 10 % apart.
 
 ## The cost per request
 
@@ -213,8 +223,9 @@ How the cost changes with the number of policies and rules, the identity source,
 | policies-rules/5x3* | Redis VM | 1 | 1 | 647 | 1,173 | −45 % | 1.53 | +0.69 | 1.68 | +0.73 | PASS |
 | policies-rules/5x3 | Redis VM | 1 | 50 | 1,715 | 8,765 | −80 % | 26.8 | +22.2 | 54.5 | +45.0 | PASS |
 
+Scenario names: policies-rules/PxR is P policies of R rules each (1x1 is the reference); identity-source is where the caller's identity comes from (ip is the reference); identity-resolver is a custom resolver, trivial (returns a header) or realistic (decodes a signed token); identity-combination is an identity of 1 to 5 parts (IP | header | ...); identity-value-size is the size of the identity's value; action is Reject, Lockout, RandomLockout or EscalatingLockout, idle (configured, never reached) or triggered (one caller exceeds the limit, so the action is applied); budget is the policy as an endpoint limit, or as a Budget on 1 or 5 endpoints sharing one count; exempt is no exempt function, or one (sync or async) returning False (every request counted) or True (never counted); key-format is short or long Redis keys.
 * the 3 runs differed by more than 10 % in requests per second: read that row with care.
-Absolute times at concurrency 1 include the network time between the VMs, which depends on where Google placed them and differs between sessions: compare the Added columns across tables and sessions, not the absolute ones.
+This table ran in sessions whose machines were further apart: at concurrency 1 the endpoint without the limiter answers in about 0.86 ms here, against 0.16 ms in the other tables, so its requests/s and absolute times are lower. The Added columns are comparable: use those.
 
 ## Features
 
@@ -237,6 +248,7 @@ Failure counting with `count=FAILURES`, and an endpoint that reads `RateLimitInf
 | rate-limit-info/without | Redis VM | 1 | 1 | 1,941 | 5,764 | −66 % | 0.50 | +0.34 | 0.61 | +0.40 | PASS |
 | rate-limit-info/without | Redis VM | 1 | 50 | 2,876 | 8,831 | −67 % | 16.1 | +10.8 | 41.0 | +30.3 | PASS |
 
+Scenario names: failure-counting/mixed counts only failures (count=FAILURES), with half the answers 401 (counted) and half 200 (refunded); rate-limit-info/with reads RateLimitInfo in the endpoint, /without does not.
 Absolute times at concurrency 1 include the network time between the VMs, which depends on where Google placed them and differs between sessions: compare the Added columns across tables and sessions, not the absolute ones.
 
 ## Throughput and latency against concurrency
@@ -298,6 +310,8 @@ Absolute times at concurrency 1 include the network time between the VMs, which 
 | Memorystore | 4 | 80 % | 7,227 | 5,771 | 2.99 | 1.31 | 5.83 | 3.74 | +2.09 | PASS |
 | Memorystore | 4 | 95 % | 7,227 | 6,851 | 6.45 | 1.36 | 248.7 | 3.73 | +245.0 | PASS |
 
+Maximum is the endpoint with the limiter's own requests/s at full speed, measured just before; both endpoints are then sent the same rate (Sent).
+
 ## Exactness under 1000 simultaneous requests
 
 Each burst releases 1000 requests from one caller at the same instant, against a limit of 100; every burst comes from a new caller.
@@ -310,6 +324,7 @@ Each burst releases 1000 requests from one caller at the same instant, against a
 | Memorystore | 1 | 20 | 20 of 20 | 100 | 0 | 0 | 436.1 | 786.8 | PASS |
 | Memorystore | 4 | 20 | 20 of 20 | 100 | 0 | 0 | 144.0 | 406.6 | PASS |
 
+p50 and Slowest p99 are the times from sending a request to its answer while the whole burst of 1000 is queued at once: they show how fast the app works through a burst, not one request's cost. Unanswered requests got no answer at all.
 A stalled answer is one whose status arrived but whose rest was delayed over 30 s on the network; it is counted by its status, and reported apart.
 
 ## Stability over 45 minutes
@@ -342,11 +357,84 @@ Redis is stopped (connections refused), frozen (nothing answers), or Memorystore
 | FAIL_OPEN | Memorystore | 0.5 s | failover | 7,142 | 312,807 × 200 in 50 s; none refused | 6,822 | yes | PASS |
 | FAIL_OPEN | Memorystore | none | failover | 6,809 | 336,052 × 200 in 51 s; none refused | 7,215 | yes | PASS |
 
+FAIL_CLOSED refuses requests with 503 while Redis cannot be reached; FAIL_OPEN allows them. The socket timeout is how long redis-py waits for Redis before giving up (none: it waits until the connection fails). Same process, keys again: after the outage, the same app process (no restart) counts in Redis again. A p99 of 0.00 ms means no latency was recorded: the requests waited until the load generator's 10 s timeout.
+
+## Memorystore failover, FAIL_CLOSED, 0.5 s socket timeout: every 5 seconds
+
+The requests answered in each 5 seconds of the failover, and how many of them were refused (503).
+
+| Seconds | Requests answered | 200 | 503 | Share refused |
+| --- | --- | --- | --- | --- |
+| 0–5 | 36,390 | 36,390 | 0 | 0.0 % |
+| 5–10 | 36,293 | 36,293 | 0 | 0.0 % |
+| 10–15 | 35,946 | 35,946 | 0 | 0.0 % |
+| 15–20 | 33,341 | 32,072 | 1,269 | 3.8 % |
+| 20–25 | 24,135 | 23,945 | 190 | 0.8 % |
+| 25–30 | 33,861 | 33,859 | 2 | 0.0 % |
+| 30–35 | 34,348 | 34,348 | 0 | 0.0 % |
+| 35–40 | 33,148 | 33,148 | 0 | 0.0 % |
+| 40–45 | 34,398 | 34,398 | 0 | 0.0 % |
+| 45–50 | 34,079 | 34,079 | 0 | 0.0 % |
+| 50–55 | 33,654 | 33,654 | 0 | 0.0 % |
+
+## Memorystore failover, FAIL_CLOSED, no socket timeout: every 5 seconds
+
+The requests answered in each 5 seconds of the failover, and how many of them were refused (503).
+
+| Seconds | Requests answered | 200 | 503 | Share refused |
+| --- | --- | --- | --- | --- |
+| 0–5 | 34,498 | 34,498 | 0 | 0.0 % |
+| 5–10 | 34,025 | 34,025 | 0 | 0.0 % |
+| 10–15 | 34,189 | 34,189 | 0 | 0.0 % |
+| 15–20 | 34,500 | 34,500 | 0 | 0.0 % |
+| 20–25 | 3,197 | 1,915 | 1,282 | 40.1 % |
+| 25–30 | 34,132 | 34,132 | 0 | 0.0 % |
+| 30–35 | 35,968 | 35,968 | 0 | 0.0 % |
+| 35–40 | 35,420 | 35,420 | 0 | 0.0 % |
+| 40–45 | 36,008 | 36,008 | 0 | 0.0 % |
+| 45–50 | 35,455 | 35,455 | 0 | 0.0 % |
+| 50–55 | 35,543 | 35,543 | 0 | 0.0 % |
+
+## Memorystore failover, FAIL_OPEN, 0.5 s socket timeout: every 5 seconds
+
+The requests answered in each 5 seconds of the failover, and how many of them were refused (503). FAIL_OPEN allows every request when Redis cannot answer, so none is refused: the failover shows only as fewer requests answered.
+
+| Seconds | Requests answered | 200 | 503 | Share refused |
+| --- | --- | --- | --- | --- |
+| 0–5 | 36,050 | 36,050 | 0 | 0.0 % |
+| 5–10 | 35,749 | 35,749 | 0 | 0.0 % |
+| 10–15 | 36,428 | 36,428 | 0 | 0.0 % |
+| 15–20 | 33,141 | 33,141 | 0 | 0.0 % |
+| 20–25 | 432 | 432 | 0 | 0.0 % |
+| 25–30 | 34,729 | 34,729 | 0 | 0.0 % |
+| 30–35 | 33,275 | 33,275 | 0 | 0.0 % |
+| 35–40 | 34,773 | 34,773 | 0 | 0.0 % |
+| 40–45 | 34,476 | 34,476 | 0 | 0.0 % |
+| 45–50 | 33,754 | 33,754 | 0 | 0.0 % |
+
+## Memorystore failover, FAIL_OPEN, no socket timeout: every 5 seconds
+
+The requests answered in each 5 seconds of the failover, and how many of them were refused (503). FAIL_OPEN allows every request when Redis cannot answer, so none is refused: the failover shows only as fewer requests answered.
+
+| Seconds | Requests answered | 200 | 503 | Share refused |
+| --- | --- | --- | --- | --- |
+| 0–5 | 34,544 | 34,544 | 0 | 0.0 % |
+| 5–10 | 34,549 | 34,549 | 0 | 0.0 % |
+| 10–15 | 34,327 | 34,327 | 0 | 0.0 % |
+| 15–20 | 20,365 | 20,365 | 0 | 0.0 % |
+| 20–25 | 32,082 | 32,082 | 0 | 0.0 % |
+| 25–30 | 36,186 | 36,186 | 0 | 0.0 % |
+| 30–35 | 36,655 | 36,655 | 0 | 0.0 % |
+| 35–40 | 36,271 | 36,271 | 0 | 0.0 % |
+| 40–45 | 35,369 | 35,369 | 0 | 0.0 % |
+| 45–50 | 35,704 | 35,704 | 0 | 0.0 % |
+
 ## Behaviour checks
 
 Every run's checks, before and after the load: 551 PASS, 11 SKIP, 1 INFO. The checks after the load are judged again from the saved results with the current rules; a verdict that changed is listed below. A run with a failed check is marked FAIL in every table above, and its numbers should not be quoted.
 
 No check failed, and none was judged differently from its recorded verdict.
+SKIP is a check that does not apply, such as a Redis key check on in-memory storage. INFO is reported, not judged, such as in-memory storage's memory growth over the soak.
 
 ## Sessions
 
@@ -383,6 +471,8 @@ Runs measured again in a later session (after a fix to the benchmark's own check
 | load/concurrency/levels/redis/w1-c200 | r261230-154814 | FAIL | r261231-074941 |
 | stability/outage/fail-closed/memorystore/w4-c50/timeout-0.5s/failover | r261230-131433 | PASS | r261231-074153 |
 | stability/outage/fail-closed/memorystore/w4-c50/timeout-default/failover | r261230-131433 | PASS | r261231-074153 |
+
+NOT CHECKED: the first run's checks could not judge its results. FAIL: a check failed. In both cases the run was measured again after a fix to the benchmark, and only the rerun is used.
 
 ## Environment
 
