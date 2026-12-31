@@ -104,5 +104,8 @@ nav:
       - info: reference/info.md
       - storage: reference/storage.md
       - errors: reference/errors.md
+  - Performance:
+      - performance/index.md
+      - Full report: performance/report.md
   - Design: design.md
   - Release notes: release-notes.md
