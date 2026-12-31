@@ -557,6 +557,25 @@ After phase 1, the same VMs and method compare `fastapi-heimdall` with **`slowap
     CPUs in the region, 12 per session) allows two at once, which brings phase 1 to
     about 10 hours. Considered: OpenTofu workspaces (one selected workspace shared by
     every process) and running the sessions one after another (about 22 hours).
+27. **The report writes Markdown, HTML or both (`--format`).** The Markdown page holds
+    the tables, for the docs site and the repository; the HTML page holds the same
+    tables and charts of the latencies (cost per request, throughput against
+    concurrency, latency at a fixed rate, the soak, the failover). Where each is shown
+    is decided later. Considered: Markdown only (no charts) and HTML only (apart from
+    the docs site).
+28. **Only the report and `summary.json` (every number it shows) are committed** to
+    `results/0.1.0/`; the raw per-run files stay in `results/cloud/` (git-ignored) and
+    are kept as an archive outside git. Considered: committing every raw file (fully
+    reproducible from the repository, but tens of MB in its history).
+29. **Three check fixes found by the full run** (253 runs, 10 failed checks, none caused
+    by the library), with the affected runs rerun under the fixed rules rather than any
+    result rewritten: (a) the Redis key checks read a sample of the keys taken right
+    after the last `/limited` run, since the keys of a minute rule expire while
+    `/baseline` runs; (b) during a failover with no socket timeout, requests may wait for
+    the switch, which is measured and reported instead of failing the check, as for a
+    frozen Redis; (c) `wrk` and `wrk2` wait 10 seconds for an answer instead of their
+    default 2, so a request slowed by an overloaded app (concurrency 200 on 1 worker,
+    with or without the limiter) is measured as latency, not counted as an error.
 
 ## Open questions
 

@@ -302,3 +302,12 @@ def test_failover_done_asks_google_until_it_is_done(monkeypatch):
     assert target.failover_done() is True
     target.restore_redis("failover", "memorystore")
     assert calls == ["i:failover", "op", "op", "i"]
+
+
+def test_the_load_tools_wait_10_seconds_before_giving_up_on_a_request():
+    from orchestrator.target import Target
+    command = Target().load_command("wrk", "http://app:8000", 200, 60)
+    assert command[command.index("--timeout") + 1] == "10s"
+    assert command[-2:] == ["--latency", "http://app:8000"]
+    rate = Target().load_command("wrk2", "http://app:8000", 200, 60, rate=3000)
+    assert "-R3000" in rate and rate[rate.index("--timeout") + 1] == "10s"

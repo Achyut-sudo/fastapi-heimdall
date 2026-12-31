@@ -9,6 +9,8 @@ RESULTS="$HERE/results/cloud"
 ZONE="us-central1-a"
 POLL_SECONDS=60
 BOOT_TIMEOUT_SECONDS=2700
+GCLOUD_TIMEOUT=60
+TRANSFER_TIMEOUT=1800
 FORBIDDEN_OPTIONS=(--target --results --sync --cloud-config --dry-run --json)
 
 usage() {
@@ -23,6 +25,9 @@ commands:
   fetch   copy the results to results/cloud/<run id>/
   down    fetch the results, then delete everything the run created
   all     up, wait for the run to end, fetch, then down (down always runs)
+  watch   wait for a run that is already running to end, fetch, then down (--run ID)
+  report  build the performance report from results/cloud/ (needs no cloud):
+          --format markdown|html|both, --from DIR, --out DIR, --allow-unclean
 
 options:
   --source local|github   where the VMs get the code (default: local)
@@ -36,6 +41,23 @@ USAGE
 }
 
 say() { printf '%s\n' "bench.sh: $*"; }
+
+with_timeout() {
+    local seconds="$1"
+    shift
+    "$@" &
+    local pid=$!
+    ( sleep "$seconds" && kill "$pid" ) </dev/null >/dev/null 2>&1 &
+    local watchdog=$!
+    local code=0
+    wait "$pid" || code=$?
+    pkill -P "$watchdog" sleep >/dev/null 2>&1 || true
+    kill "$watchdog" >/dev/null 2>&1 || true
+    wait "$watchdog" 2>/dev/null || true
+    return "$code"
+}
+
+gc() { with_timeout "$GCLOUD_TIMEOUT" gcloud "$@"; }
 fail() { printf '%s\n' "bench.sh: error: $*" >&2; exit 1; }
 
 COMMAND="${1:-}"
@@ -197,7 +219,7 @@ cmd_up() {
         || fail "creating the bucket failed; run bench.sh down --run $RUN_ID to delete anything created"
     if [ "$SOURCE_KIND" = "local" ]; then
         archive="$(pack_code)"
-        gcloud storage cp --quiet "$archive" "gs://$(bucket)/code.tar.gz"
+        with_timeout "$TRANSFER_TIMEOUT" gcloud storage cp --quiet "$archive" "gs://$(bucket)/code.tar.gz" || fail "uploading the code failed; run bench.sh down --run $RUN_ID to delete anything created"
         rm -f "$archive"
     fi
     say "creating the network, the VMs and the rest (Memorystore takes a few minutes)"
@@ -206,8 +228,20 @@ cmd_up() {
     say "created run $RUN_ID; the VMs are setting themselves up, then the run starts. Watch it with: bench.sh status"
 }
 
+read_status() {
+    local found
+    found="$(gc storage cat "gs://$(bucket)/results/status.json" 2>/dev/null)" || return 1
+    printf '%s' "$found" | json_field 'data["state"]' >/dev/null 2>&1 || return 1
+    printf '%s' "$found"
+}
+
 run_state() {
-    gcloud storage cat "gs://$(bucket)/results/status.json" 2>/dev/null | json_field 'data["state"]' 2>/dev/null || echo "booting"
+    local found
+    if found="$(read_status)"; then
+        printf '%s' "$found" | json_field 'data["state"]'
+    else
+        echo "unknown"
+    fi
 }
 
 cmd_status() {
@@ -215,18 +249,19 @@ cmd_status() {
     say "run $RUN_ID, bucket $(bucket)"
     for role in app redis load; do
         local line
-        line="$(gcloud compute instances get-serial-port-output "hb-$RUN_ID-$role" --zone "$ZONE" 2>/dev/null | grep -o 'heimdall-bench [0-9T:Z-]* \[[a-z]*\] .*' | tail -1 || true)"
+        line="$(gc compute instances get-serial-port-output "hb-$RUN_ID-$role" --zone "$ZONE" 2>/dev/null | grep -o 'heimdall-bench [0-9T:Z-]* \[[a-z]*\] .*' | tail -1 || true)"
         printf '  %-6s %s\n' "$role" "${line:-(no boot output yet, or the VM is gone)}"
     done
     local memorystore
-    memorystore="$(gcloud redis instances list --region "${ZONE%-*}" --filter="labels.heimdall-bench=$RUN_ID" --format="value(name)" 2>/dev/null | tr '\n' ' ')"
+    memorystore="$(gc redis instances list --region "${ZONE%-*}" --filter="labels.heimdall-bench=$RUN_ID" --format="value(name)" 2>/dev/null | tr '\n' ' ' || true)"
     [ -z "$memorystore" ] || say "WARNING: Memorystore is running ($memorystore) and has no maximum lifetime: it is billed until bench.sh down deletes it"
-    if gcloud storage cat "gs://$(bucket)/results/status.json" >/dev/null 2>&1; then
-        gcloud storage cat "gs://$(bucket)/results/status.json" | json_field '"  state {state}: {completed} completed, {resumed} resumed, {failed} failed, {skipped} skipped, {checks_failed} with failed checks, of {total}; now {current}".format(**data)'
-        gcloud storage cat "gs://$(bucket)/results/progress.log" 2>/dev/null | tail -8 | sed 's/^/  | /'
+    local status
+    if status="$(read_status)"; then
+        printf '%s' "$status" | json_field '"  state {state}: {completed} completed, {resumed} resumed, {failed} failed, {skipped} skipped, {checks_failed} with failed checks, of {total}; now {current}".format(**data)'
+        gc storage cat "gs://$(bucket)/results/progress.log" 2>/dev/null | tail -8 | sed 's/^/  | /' || true
     else
-        say "the bucket has no progress yet; the orchestrator's latest console lines:"
-        gcloud compute instances get-serial-port-output "hb-$RUN_ID-load" --zone "$ZONE" 2>/dev/null \
+        say "the run's status is not available right now (not written yet, or the read failed); the orchestrator's latest console lines:"
+        gc compute instances get-serial-port-output "hb-$RUN_ID-load" --zone "$ZONE" 2>/dev/null \
             | grep -E '^[0-9]{2}:[0-9]{2}:[0-9]{2}  |Traceback|Error' | tail -8 | sed 's/^/  | /' || true
     fi
 }
@@ -234,11 +269,11 @@ cmd_status() {
 cmd_fetch() {
     select_run
     mkdir -p "$RESULTS/$RUN_ID"
-    if ! gcloud storage ls "gs://$(bucket)/results/" >/dev/null 2>&1; then
+    if ! gc storage ls "gs://$(bucket)/results/" >/dev/null 2>&1; then
         say "the run produced no results yet; nothing to fetch"
         return 0
     fi
-    gcloud storage rsync --recursive --quiet "gs://$(bucket)/results" "$RESULTS/$RUN_ID"
+    with_timeout "$TRANSFER_TIMEOUT" gcloud storage rsync --recursive --quiet "gs://$(bucket)/results" "$RESULTS/$RUN_ID" || fail "copying the results failed or took over $((TRANSFER_TIMEOUT / 60)) minutes"
     say "results in $RESULTS/$RUN_ID"
 }
 
@@ -269,28 +304,45 @@ cmd_list() {
     done
 }
 
+wait_for_end() {
+    local state started=$SECONDS seen=0
+    while :; do
+        state="$(run_state)"
+        case "$state" in
+            finished|failed) say "the run is $state"; return 0 ;;
+            unknown)
+                if [ "$seen" = 0 ] && [ $((SECONDS - started)) -gt "$BOOT_TIMEOUT_SECONDS" ]; then
+                    say "the run has not reported any state $((BOOT_TIMEOUT_SECONDS / 60)) minutes after the machines were created; giving up"
+                    return 0
+                fi ;;
+            *) seen=1 ;;
+        esac
+        sleep "$POLL_SECONDS"
+        cmd_status 2>/dev/null | tail -3 || true
+    done
+}
+
 cmd_all() {
     if [ "$KEEP" = 0 ]; then
         trap 'if [ "$UP_STARTED" = 1 ]; then say "running down"; cmd_down; fi' EXIT
     fi
     cmd_up
-    local state started=$SECONDS
-    while :; do
-        state="$(run_state)"
-        case "$state" in
-            finished|failed) say "the run is $state"; break ;;
-            booting)
-                if [ $((SECONDS - started)) -gt "$BOOT_TIMEOUT_SECONDS" ]; then
-                    say "the run has not started $((BOOT_TIMEOUT_SECONDS / 60)) minutes after the machines were created; giving up"
-                    break
-                fi ;;
-        esac
-        sleep "$POLL_SECONDS"
-        cmd_status | tail -3 || true
-    done
+    wait_for_end
+}
+
+cmd_watch() {
+    [ -n "$RUN_ID" ] || fail "watch needs --run ID (see bench.sh list)"
+    select_run
+    say "watching run $RUN_ID until it ends$([ "$KEEP" = 0 ] && echo ', then fetching and deleting it')"
+    if [ "$KEEP" = 0 ]; then
+        UP_STARTED=1
+        trap 'if [ "$UP_STARTED" = 1 ]; then say "running down"; cmd_down; fi' EXIT
+    fi
+    wait_for_end
 }
 
 case "$COMMAND" in
+    report) (cd "$HERE" && uv run --quiet python -m report ${SELECTION[@]+"${SELECTION[@]}"}) ;;
     plan) cmd_plan ;;
     list) cmd_list ;;
     up) cmd_up ;;
@@ -298,6 +350,7 @@ case "$COMMAND" in
     fetch) cmd_fetch ;;
     down) cmd_down ;;
     all) cmd_all ;;
+    watch) cmd_watch ;;
     -h|--help|help) usage ;;
     *) usage; exit 2 ;;
 esac

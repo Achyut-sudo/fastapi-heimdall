@@ -345,18 +345,32 @@ def after_at_most_limit_allowed(context : dict) :
     return all(value <= bound for value in seen.values()), f"at most {bound} allowed per run", json.dumps(seen)
 
 
-def _redis_keys(context : dict, sample : int = 2000) -> list[tuple[str, int]] :
-    if context["run"].storage == "memory" :
-        raise Skip("in-memory storage has no keys to inspect from outside the app")
-    client = context["redis"]()
+KEY_CHECKS = {"keys-have-ttls", "short-key-form", "long-key-form", "budget-shared-count"}
+KEY_SAMPLE = 2000
+
+
+def sample_keys(client, prefix : str, sample : int = KEY_SAMPLE) -> list[list] :
     keys = []
-    for key in client.scan_iter(match=f"{context['prefix']}:*", count=1000) :
+    for key in client.scan_iter(match=f"{prefix}:*", count=1000) :
         keys.append(key.decode())
         if len(keys) >= sample :
             break
+    return [[key, client.ttl(key)] for key in keys]
+
+
+def _redis_keys(context : dict, sample : int = KEY_SAMPLE) -> list[tuple[str, int]] :
+    if context["run"].storage == "memory" :
+        raise Skip("in-memory storage has no keys to inspect from outside the app")
+    snapshot = context["directory"] / "keys.json"
+    if snapshot.exists() :
+        keys = [tuple(entry) for entry in json.loads(snapshot.read_text())]
+        where = "right after the last /limited run"
+    else :
+        keys = [tuple(entry) for entry in sample_keys(context["redis"](), context["prefix"], sample)]
+        where = "after the run"
     if not keys :
-        raise AssertionError(f"no keys found with the prefix {context['prefix']}")
-    return [(key, client.ttl(key)) for key in keys]
+        raise AssertionError(f"no keys found with the prefix {context['prefix']} {where}")
+    return keys
 
 
 def _identity_segment(key : str) -> str :
@@ -473,17 +487,22 @@ def _hangs(run) -> bool :
 def _during_failover(context : dict, status : str, behaviour : str) :
     during = _segment(context, "during")
     timeline = json.loads((context["directory"] / "limited" / "during-timeline.json").read_text())
-    clean = all(during["errors"][name] == 0 for name in SOCKET_ERRORS)
+    no_timeout = context["run"].socket_timeout is None
+    judged = [name for name in SOCKET_ERRORS if not (no_timeout and name == "timeout")]
+    clean = all(during["errors"][name] == 0 for name in judged)
     allowed = {"200", status}
     unexpected = {key: value for key, value in during["statuses"].items() if key not in allowed and value}
     refused = [entry for entry in timeline if entry["statuses"].get("503")]
+    hung = during["errors"]["timeout"] if no_timeout else 0
     measured = (
         f"{_answered(during)} answered over {len(timeline)} slices ({sum(entry['seconds'] for entry in timeline):.0f} s): {during['statuses']}, errors {during['errors']}; "
         + (f"503 in {len(refused)} slices ({sum(entry['statuses']['503'] for entry in refused)} requests, about {sum(entry['seconds'] for entry in refused):.0f} s)" if refused else "no request refused")
+        + (f"; {hung} requests waited over the load tool's 2 s timeout, as there was no socket timeout" if hung else "")
     )
+    waits = "; with no socket timeout, requests may wait for the switch, and how many did is measured" if no_timeout else ""
     if status == "503" :
-        return clean and not unexpected, "during the failover every answer is 200 or 503 (FAIL_CLOSED), with no socket errors; how many 503s, and for how long, is measured", measured
-    return clean and not unexpected, "during the failover every answer is 200 (FAIL_OPEN), with no socket errors", measured
+        return clean and not unexpected, "during the failover every answer is 200 or 503 (FAIL_CLOSED), with no connection, read or write errors" + ("" if no_timeout else " or timeouts") + "; how many 503s, and for how long, is measured" + waits, measured
+    return clean and not unexpected, "during the failover every answer is 200 (FAIL_OPEN), with no connection, read or write errors" + ("" if no_timeout else " or timeouts") + waits, measured
 
 
 def _during(context : dict, status : str, behaviour : str) :

@@ -7,6 +7,7 @@ import urllib.request
 from pathlib import Path
 
 BENCHMARKS = Path(__file__).resolve().parent.parent
+LOAD_TIMEOUT_SECONDS = 10
 
 
 class TargetError(RuntimeError):
@@ -55,4 +56,4 @@ class Target :
         command = [tool, f"-t{threads}", f"-c{connections}", f"-d{seconds}s", "-s", str(BENCHMARKS / "loadgen" / "bench.lua")]
         if rate is not None :
             command += [f"-R{max(1, round(rate))}"]
-        return command + ["--latency", base_url]
+        return command + ["--timeout", f"{LOAD_TIMEOUT_SECONDS}s", "--latency", base_url]

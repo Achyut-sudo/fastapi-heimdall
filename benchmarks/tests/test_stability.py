@@ -436,3 +436,62 @@ def test_failover_checks_judge_the_answers_not_the_blip(tmp_path, scenario, slic
     run = _run(scenario, "memorystore", socket_timeout=0.5, outage="failover")
     check = "unavailable-during-outage" if "closed" in scenario else "allowed-during-outage"
     assert _after(_context(tmp_path, run), check).status == status
+
+
+def test_the_keys_are_sampled_right_after_the_limited_runs(tmp_path, monkeypatch):
+    events = []
+
+    class Redis:
+        def scan_iter(self, match, count):
+            events.append(("scan", match))
+            return iter([b"bench-x:{budget[bench]}:r[ip]:h:minute"])
+
+        def ttl(self, key):
+            return 42
+
+    class Target:
+        def redis_client(self, storage="redis"):
+            return Redis()
+
+    def load(target, run, base_url, lua, seconds, result, **options):
+        if result is not None:
+            events.append(result.parent.name + "/" + result.name)
+            data = {"requests_per_second": 1.0, "latency": {"p99_us": 1}, "statuses": {}}
+            result.write_text(json.dumps(data))
+            return data
+        return None
+
+    monkeypatch.setattr(runner, "_load", load)
+    run = _run("configuration/budget/5-endpoints", "redis", load=("concurrency", 1))
+    context = {"run": run, "timing": run.timing(Options(runs=2, duration=1)), "directory": tmp_path, "tokens": None, "base_url": "http://fake", "target": Target(), "prefix": "bench-x"}
+    runner._steady(context)
+    assert events == ["limited/run1.json", "limited/run2.json", ("scan", "bench-x:*"), "baseline/run1.json", "baseline/run2.json"]
+    assert json.loads((tmp_path / "keys.json").read_text()) == [["bench-x:{budget[bench]}:r[ip]:h:minute", 42]]
+    context = _context(tmp_path, run) | {"redis": lambda: (_ for _ in ()).throw(AssertionError("Redis was read again"))}
+    assert _after(context, "budget-shared-count").status == "PASS"
+
+
+def test_runs_without_key_checks_take_no_sample(tmp_path, monkeypatch):
+    def load(target, run, base_url, lua, seconds, result, **options):
+        if result is None:
+            return None
+        data = {"requests_per_second": 1.0, "latency": {"p99_us": 1}, "statuses": {}}
+        result.write_text(json.dumps(data))
+        return data
+
+    monkeypatch.setattr(runner, "_load", load)
+    run = _run("cost/check/allowed", "redis", load=("concurrency", 1), workers=1)
+    context = {"run": run, "timing": run.timing(Options(runs=1, duration=1)), "directory": tmp_path, "tokens": None, "base_url": "http://fake", "target": None, "prefix": "bench-x"}
+    runner._steady(context)
+    assert not (tmp_path / "keys.json").exists()
+
+
+def test_a_failover_without_a_socket_timeout_may_make_requests_wait(tmp_path):
+    _failover_results(tmp_path, [({"200": 34000}, {}), ({"200": 129, "503": 1170}, {}), ({"200": 32476, "503": 8}, {"timeout": 8})])
+    run = _run("stability/outage/fail-closed", "memorystore", socket_timeout=None, outage="failover")
+    result = _after(_context(tmp_path, run), "unavailable-during-outage")
+    assert result.status == "PASS" and "8 requests waited over the load tool's 2 s timeout, as there was no socket timeout" in result.seen
+    with_timeout = _run("stability/outage/fail-closed", "memorystore", socket_timeout=0.5, outage="failover")
+    assert _after(_context(tmp_path, with_timeout), "unavailable-during-outage").status == "FAIL"
+    _failover_results(tmp_path, [({"200": 34000}, {}), ({"200": 129, "503": 1170}, {"read": 3})])
+    assert _after(_context(tmp_path, run), "unavailable-during-outage").status == "FAIL"

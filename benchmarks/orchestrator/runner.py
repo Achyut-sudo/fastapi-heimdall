@@ -159,6 +159,10 @@ def _steady(context : dict) -> None :
             _load(context["target"], run, context["base_url"], lua, timing["warmup_seconds"], None, rate=rate)
         for index in range(1, timing["runs"] + 1) :
             _describe(name, f"run {index}", _load(context["target"], run, context["base_url"], lua, timing["run_seconds"], directory / name / f"run{index}.json", rate=rate))
+        if name == "limited" and run.storage != "memory" and checks.KEY_CHECKS & set(run.scenario["checks"]) :
+            keys = checks.sample_keys(context["target"].redis_client(run.storage), context["prefix"])
+            (directory / "keys.json").write_text(json.dumps(keys))
+            _log(f"    {len(keys)} Redis keys sampled for the key checks, right after the last /limited run")
 
 
 def _soak(context : dict) -> None :
