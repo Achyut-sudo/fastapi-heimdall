@@ -304,3 +304,8 @@ def test_each_session_shows_its_measured_round_trip_and_older_ones_a_dash():
     found = tables.round_trip({"memorystore": 0.41, "app": 0.05, "redis": 0.06})
     assert found == "app 0.05, Redis VM 0.06, Memorystore 0.41"
     assert tables.round_trip(None) == "-"
+
+
+def test_the_outage_note_states_the_app_pool_wait():
+    from app.main import REDIS_POOL
+    assert f"at most {REDIS_POOL['timeout']} s for a free connection" in tables.OUTAGE_NOTE
